@@ -12,10 +12,65 @@ def _kind_approved(user, kind: str) -> bool:
     ).exists()
 
 
+def _profile_suspended(user, *, merchant: bool = False, investor: bool = False) -> bool:
+    if merchant and hasattr(user, "merchant_profile"):
+        return user.merchant_profile.account_status == "suspended"
+    if investor and hasattr(user, "investor_profile"):
+        return user.investor_profile.account_status == "suspended"
+    return False
+
+
+def admin_capabilities_for(user) -> list[str]:
+    if not user or not getattr(user, "is_admin", False):
+        return []
+    membership = getattr(user, "admin_membership", None)
+    if membership is None:
+        try:
+            from admin_ops.models import AdminMembership
+
+            membership = AdminMembership.objects.select_related("role").filter(user=user).first()
+        except Exception:
+            membership = None
+    if membership and membership.is_active:
+        return sorted(membership.capability_set())
+    if getattr(user, "is_admin", False):
+        from admin_ops.models import ALL_ADMIN_CAPABILITIES
+
+        return list(ALL_ADMIN_CAPABILITIES)
+    return []
+
+
+def user_has_admin_capability(user, *capabilities: str) -> bool:
+    if not user or not getattr(user, "is_admin", False):
+        return False
+    caps = set(admin_capabilities_for(user))
+    return all(c in caps for c in capabilities)
+
+
 class IsAdmin(BasePermission):
     def has_permission(self, request, view):
         user = request.user
-        return bool(user and user.is_authenticated and getattr(user, "is_admin", False))
+        if not (user and user.is_authenticated and getattr(user, "is_admin", False)):
+            return False
+        membership = getattr(user, "admin_membership", None)
+        if membership is not None and not membership.is_active:
+            return False
+        return True
+
+
+class HasAdminCapability(BasePermission):
+    """Attach required_capabilities on the view, or subclass with class attrs."""
+
+    required_capabilities: tuple[str, ...] = ()
+    message = "You do not have permission for this admin action."
+
+    def has_permission(self, request, view):
+        if not IsAdmin().has_permission(request, view):
+            return False
+        required = getattr(view, "required_capabilities", None) or self.required_capabilities
+        if not required:
+            return True
+        return user_has_admin_capability(request.user, *required)
 
 
 class IsMerchant(BasePermission):
@@ -65,10 +120,30 @@ class HasApprovedKyc(HasApprovedVerification):
     required_kind = "kyc"
     message = "Investor KYC must be approved by Didit and an admin before this action."
 
+    def has_permission(self, request, view):
+        if not super().has_permission(request, view):
+            return False
+        if getattr(request.user, "is_admin", False):
+            return True
+        if _profile_suspended(request.user, investor=True):
+            self.message = "Investor account is suspended."
+            return False
+        return True
+
 
 class HasApprovedKyb(HasApprovedVerification):
     required_kind = "kyb"
     message = "Merchant KYB must be approved by Didit and an admin before this action."
+
+    def has_permission(self, request, view):
+        if not super().has_permission(request, view):
+            return False
+        if getattr(request.user, "is_admin", False):
+            return True
+        if _profile_suspended(request.user, merchant=True):
+            self.message = "Merchant account is suspended."
+            return False
+        return True
 
 
 class HasApprovedActorVerification(BasePermission):
@@ -83,16 +158,28 @@ class HasApprovedActorVerification(BasePermission):
         if getattr(user, "is_admin", False):
             return True
         if user.has_merchant and not user.has_investor:
+            if _profile_suspended(user, merchant=True):
+                self.message = "Merchant account is suspended."
+                return False
             return _kind_approved(user, "kyb")
         if user.has_investor and not user.has_merchant:
+            if _profile_suspended(user, investor=True):
+                self.message = "Investor account is suspended."
+                return False
             return _kind_approved(user, "kyc")
         role = ""
         data = getattr(request, "data", None)
         if isinstance(data, dict):
             role = str(data.get("role") or "").lower()
         if role == "merchant":
+            if _profile_suspended(user, merchant=True):
+                self.message = "Merchant account is suspended."
+                return False
             return _kind_approved(user, "kyb")
         if role == "investor":
+            if _profile_suspended(user, investor=True):
+                self.message = "Investor account is suspended."
+                return False
             return _kind_approved(user, "kyc")
         return False
 

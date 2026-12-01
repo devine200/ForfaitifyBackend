@@ -63,6 +63,7 @@ class KycRecord(UUIDModel):
     )
     liveness_score = models.FloatField(null=True, blank=True)
     raw_webhook_payload = models.JSONField(null=True, blank=True)
+    admin_notes = models.TextField(blank=True, default="")
 
     class Meta:
         ordering = ["-updated_at"]

@@ -20,7 +20,7 @@ from notifications.serializers import NotificationSerializer
 logger = logging.getLogger(__name__)
 User = get_user_model()
 
-EmailBucket = Literal["money", "cosign", "investment"] | bool
+EmailBucket = Literal["money", "cosign", "investment", "security"] | bool
 
 
 def user_group(user_id) -> str:

@@ -7,11 +7,30 @@ import hmac
 import json
 import uuid
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Literal
 
 from django.conf import settings
 
+from common.runtime import allow_payment_dummy, is_prod, payment_dummy_instant_settle
+
 Kind = Literal["deposit", "withdrawal", "invoice_payout"]
+
+_SUCCESS = {
+    "successful",
+    "success",
+    "completed",
+    "charge.completed",
+    "transfer.completed",
+}
+_REJECTED = {
+    "failed",
+    "failure",
+    "declined",
+    "rejected",
+    "cancelled",
+    "canceled",
+}
 
 
 @dataclass
@@ -54,6 +73,35 @@ def _frontend_return_url(ref: str) -> str:
     return f"{base}/payments/return?ref={ref}"
 
 
+def _header(headers: dict[str, str], name: str) -> str:
+    wanted = name.lower()
+    for key, value in headers.items():
+        if key.lower() == wanted and value:
+            return str(value)
+    return ""
+
+
+def _amount_to_cents(data: dict) -> int:
+    if data.get("amount_cents") is not None:
+        try:
+            cents = int(data["amount_cents"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("amount_cents is not an integer.") from exc
+        if cents <= 0:
+            raise ValueError("amount_cents must be positive.")
+        return cents
+    if data.get("amount") is None:
+        raise ValueError("Webhook amount is required.")
+    try:
+        major = Decimal(str(data["amount"]))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError("amount is not a decimal quantity.") from exc
+    cents = (major * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    if cents <= 0:
+        raise ValueError("amount must be positive.")
+    return int(cents)
+
+
 def create_deposit(
     user_id: str,
     amount_cents: int,
@@ -67,36 +115,59 @@ def create_deposit(
     ref = f"{processor}_dep_{uuid.uuid4().hex[:16]}"
 
     if processor == "dummy":
-        return PaymentResult(
-            success=True,
-            processor=processor,
-            processor_ref=ref,
-            status="successful",
-            message="Dummy deposit succeeded.",
-            raw={
-                "user_id": user_id,
-                "amount_cents": amount_cents,
-                "currency": currency,
-                "idempotency_key": idempotency_key,
-            },
-        )
-
-    if processor == "flutterwave":
-        # Stub until FLUTTERWAVE_SECRET_KEY is set; shape matches hosted checkout.
-        secret = getattr(settings, "FLUTTERWAVE_SECRET_KEY", "") or ""
-        checkout = _frontend_return_url(ref)
+        if is_prod() or not allow_payment_dummy():
+            return PaymentResult(
+                success=False,
+                processor=processor,
+                processor_ref=ref,
+                status="rejected",
+                message="Dummy processor is not allowed in this runtime mode.",
+            )
         raw: dict[str, Any] = {
             "user_id": user_id,
             "amount_cents": amount_cents,
             "currency": currency,
             "idempotency_key": idempotency_key,
             "customer_email": customer_email,
+            "settlement_path": (
+                "instant" if payment_dummy_instant_settle() else "checkout_webhook"
+            ),
+            "simulate_settle_available": not payment_dummy_instant_settle(),
+        }
+        if payment_dummy_instant_settle():
+            return PaymentResult(
+                success=True,
+                processor=processor,
+                processor_ref=ref,
+                status="successful",
+                message="Dummy deposit succeeded (instant test settle).",
+                raw=raw,
+            )
+        checkout = _frontend_return_url(ref)
+        return PaymentResult(
+            success=True,
+            processor=processor,
+            processor_ref=ref,
+            status="pending",
+            message="Dummy deposit pending signed webhook confirmation.",
+            checkout_url=checkout,
+            raw=raw,
+        )
+
+    if processor == "flutterwave":
+        secret = getattr(settings, "FLUTTERWAVE_SECRET_KEY", "") or ""
+        checkout = _frontend_return_url(ref)
+        raw = {
+            "user_id": user_id,
+            "amount_cents": amount_cents,
+            "currency": currency,
+            "idempotency_key": idempotency_key,
+            "customer_email": customer_email,
             "stub": not bool(secret),
+            "settlement_path": "checkout_webhook",
         }
         if secret:
-            # Real call would POST https://api.flutterwave.com/v3/payments
             raw["note"] = "Use Flutterwave standard payment API with this tx_ref."
-            checkout = _frontend_return_url(ref)
         return PaymentResult(
             success=True,
             processor=processor,
@@ -113,6 +184,8 @@ def create_deposit(
         processor_ref=ref,
         status="pending",
         message="Deposit intent created.",
+        checkout_url=_frontend_return_url(ref),
+        raw={"settlement_path": "checkout_webhook"},
     )
 
 
@@ -153,12 +226,20 @@ def initiate_transfer(
     currency: str | None = None,
     narration: str = "",
 ) -> TransferResult:
-    """Send money after admin approval. Dummy settles immediately; Flutterwave stubs pending."""
+    """Send money after admin approval. Dummy settles in test; Flutterwave stays pending without keys."""
     processor = _processor()
     currency = (currency or settings.DEFAULT_CURRENCY or "NGN").upper()
     transfer_ref = f"{processor_ref}_xfer"
 
     if processor == "dummy":
+        if is_prod() or not allow_payment_dummy():
+            return TransferResult(
+                success=False,
+                processor=processor,
+                processor_ref=transfer_ref,
+                status="rejected",
+                message="Dummy processor is not allowed in this runtime mode.",
+            )
         return TransferResult(
             success=True,
             processor=processor,
@@ -176,14 +257,17 @@ def initiate_transfer(
 
     if processor == "flutterwave":
         secret = getattr(settings, "FLUTTERWAVE_SECRET_KEY", "") or ""
+        # Never invent success without a live key — stay pending for webhook/ack.
         return TransferResult(
             success=True,
             processor=processor,
             processor_ref=transfer_ref,
-            status="successful" if not secret else "pending",
-            message="Flutterwave transfer initiated (stub)."
-            if not secret
-            else "Flutterwave transfer submitted.",
+            status="pending",
+            message=(
+                "Flutterwave transfer submitted."
+                if secret
+                else "Flutterwave transfer pending (no API key; await webhook or configure keys)."
+            ),
             raw={
                 "user_id": user_id,
                 "amount_cents": amount_cents,
@@ -203,30 +287,49 @@ def initiate_transfer(
     )
 
 
+def build_signed_dummy_webhook_body(
+    *,
+    processor_ref: str,
+    amount_cents: int,
+    currency: str,
+    status: str = "successful",
+) -> tuple[bytes, dict[str, str]]:
+    """Build a body + headers that pass verify_webhook_signature for the dummy processor."""
+    payload = {
+        "data": {
+            "tx_ref": processor_ref,
+            "status": status,
+            "amount_cents": amount_cents,
+            "currency": currency,
+        }
+    }
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    secret = settings.PAYMENT_WEBHOOK_SECRET or ""
+    headers = {"x-payment-signature": secret}
+    return body, headers
+
+
 def parse_webhook(headers: dict[str, str], body: bytes) -> WebhookEvent:
     payload = json.loads(body.decode() or "{}")
     data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-    status_raw = (
-        data.get("status")
-        or payload.get("status")
-        or payload.get("event")
-        or "successful"
-    )
+    status_raw = data.get("status") or payload.get("status") or payload.get("event")
+    if not status_raw or not str(status_raw).strip():
+        raise ValueError("Webhook status is required.")
     status_norm = str(status_raw).strip().lower()
-    if status_norm in {"successful", "success", "completed", "charge.completed"}:
+    if status_norm in _SUCCESS:
         status = "successful"
-    elif status_norm in {"failed", "failure", "declined", "rejected"}:
+    elif status_norm in _REJECTED:
         status = "rejected"
     else:
-        status = status_norm
+        status = "pending"
 
-    amount = data.get("amount")
-    amount_cents = data.get("amount_cents")
-    if amount_cents is None and amount is not None:
+    amount_cents: int | None = None
+    if status == "successful":
+        amount_cents = _amount_to_cents(data)
+    elif data.get("amount_cents") is not None or data.get("amount") is not None:
         try:
-            # Flutterwave amounts are major units (e.g. NGN naira).
-            amount_cents = int(round(float(amount) * 100))
-        except (TypeError, ValueError):
+            amount_cents = _amount_to_cents(data)
+        except ValueError:
             amount_cents = None
 
     ref = (
@@ -237,13 +340,18 @@ def parse_webhook(headers: dict[str, str], body: bytes) -> WebhookEvent:
         or payload.get("processor_ref")
         or ""
     )
+    if not str(ref).strip():
+        raise ValueError("Webhook processor reference is required.")
     kind = data.get("kind") or payload.get("kind")
+    currency = data.get("currency") or payload.get("currency")
+    if status == "successful" and not currency:
+        raise ValueError("Webhook currency is required for successful events.")
     return WebhookEvent(
         processor_ref=str(ref),
         status=status,
         kind=kind,
         amount_cents=amount_cents,
-        currency=(data.get("currency") or payload.get("currency")),
+        currency=str(currency).upper() if currency else None,
         raw=payload,
     )
 
@@ -251,30 +359,27 @@ def parse_webhook(headers: dict[str, str], body: bytes) -> WebhookEvent:
 def verify_webhook_signature(headers: dict[str, str], body: bytes) -> bool:
     processor = _processor()
     if processor == "dummy":
-        secret = settings.PAYMENT_WEBHOOK_SECRET
-        if not secret:
-            return True
-        return headers.get("x-payment-signature") == secret
+        if is_prod() or not allow_payment_dummy():
+            return False
+        secret = settings.PAYMENT_WEBHOOK_SECRET or ""
+        provided = _header(headers, "x-payment-signature")
+        if not secret or not provided:
+            return False
+        return hmac.compare_digest(provided, secret)
 
-    # Flutterwave: verif-hash header must match FLUTTERWAVE_WEBHOOK_HASH (or PAYMENT_WEBHOOK_SECRET).
     expected = (
         getattr(settings, "FLUTTERWAVE_WEBHOOK_HASH", "")
         or settings.PAYMENT_WEBHOOK_SECRET
         or ""
     )
     if not expected:
-        # Refuse unsigned live webhooks when Flutterwave is selected.
         return False
     provided = (
-        headers.get("verif-hash")
-        or headers.get("Verif-Hash")
-        or headers.get("x-payment-signature")
-        or ""
+        _header(headers, "verif-hash") or _header(headers, "x-payment-signature")
     )
     if not provided:
         return False
-    if hmac.compare_digest(str(provided), str(expected)):
+    if hmac.compare_digest(provided, expected):
         return True
-    # Optional HMAC of body for custom proxies.
     digest = hmac.new(expected.encode(), body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(digest, str(provided))
+    return hmac.compare_digest(digest, provided)

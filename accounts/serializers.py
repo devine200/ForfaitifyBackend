@@ -34,6 +34,9 @@ class RegisterSerializer(serializers.Serializer):
     date_of_birth = serializers.DateField()
     role = serializers.ChoiceField(choices=["merchant", "investor"])
     business_name = serializers.CharField(max_length=255, required=False, allow_blank=True)
+    cosign_invite_token = serializers.CharField(
+        max_length=64, required=False, allow_blank=True, default=""
+    )
 
     def validate_date_of_birth(self, value: date):
         if value > timezone.localdate():
@@ -58,6 +61,9 @@ class RegisterSerializer(serializers.Serializer):
 class EmailOtpSerializer(serializers.Serializer):
     email = serializers.EmailField()
     otp = serializers.CharField(max_length=12)
+    cosign_invite_token = serializers.CharField(
+        max_length=64, required=False, allow_blank=True, default=""
+    )
 
 
 class EmailSerializer(serializers.Serializer):
@@ -112,6 +118,8 @@ class MeSerializer(serializers.ModelSerializer):
     kyc = serializers.SerializerMethodField()
     merchant_profile = serializers.SerializerMethodField()
     investor_profile = serializers.SerializerMethodField()
+    admin_role = serializers.SerializerMethodField()
+    admin_capabilities = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -131,6 +139,8 @@ class MeSerializer(serializers.ModelSerializer):
             "kyc",
             "merchant_profile",
             "investor_profile",
+            "admin_role",
+            "admin_capabilities",
             "created_at",
         )
 
@@ -139,6 +149,7 @@ class MeSerializer(serializers.ModelSerializer):
         if not kyc:
             return {
                 "verification_kind": "",
+                "provider_session_id": "",
                 "provider_status": "pending",
                 "admin_status": "pending",
                 "is_fully_approved": False,
@@ -147,6 +158,7 @@ class MeSerializer(serializers.ModelSerializer):
             }
         return {
             "verification_kind": kyc.verification_kind,
+            "provider_session_id": kyc.provider_session_id or "",
             "provider_status": kyc.provider_status,
             "admin_status": kyc.admin_status,
             "is_fully_approved": kyc.is_fully_approved,
@@ -175,6 +187,29 @@ class MeSerializer(serializers.ModelSerializer):
             "account_status": p.account_status,
             "agreement_accepted_at": p.agreement_accepted_at,
         }
+
+    def get_admin_role(self, obj):
+        if not obj.is_admin:
+            return None
+        membership = getattr(obj, "admin_membership", None)
+        if membership is None:
+            try:
+                from admin_ops.models import AdminMembership
+
+                membership = AdminMembership.objects.select_related("role").filter(user=obj).first()
+            except Exception:
+                return None
+        if not membership or not membership.is_active:
+            return None
+        return {
+            "slug": membership.role.slug,
+            "name": membership.role.name,
+        }
+
+    def get_admin_capabilities(self, obj):
+        from common.permissions import admin_capabilities_for
+
+        return admin_capabilities_for(obj)
 
 
 def issue_tokens_for(user: User) -> dict:

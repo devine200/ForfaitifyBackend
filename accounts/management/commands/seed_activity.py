@@ -376,17 +376,6 @@ class Command(BaseCommand):
         if pool is not None:
             self._move(
                 user,
-                funded.funded_amount_cents,
-                BalanceTransaction.Type.FUNDING,
-                now - timedelta(days=7),
-                f"Invoice funding {funded.code}",
-                f"{slug}-fund-02",
-                invoice=funded,
-                pool=pool,
-                stats=stats,
-            )
-            self._move(
-                user,
                 repaid.funded_amount_cents,
                 BalanceTransaction.Type.FUNDING,
                 now - timedelta(days=45),
@@ -404,6 +393,15 @@ class Command(BaseCommand):
                 stats=stats,
                 payout=payout,
             )
+            # Working capital for repayment — do not spend other invoices' undrawn funding.
+            self._deposit(
+                user,
+                repaid.repayment_amount_cents,
+                now - timedelta(days=16),
+                None,
+                f"{slug}-dep-repay-03",
+                stats=stats,
+            )
             self._move(
                 user,
                 repaid.repayment_amount_cents,
@@ -413,6 +411,18 @@ class Command(BaseCommand):
                 f"{slug}-repay-03",
                 invoice=repaid,
                 debit=True,
+                stats=stats,
+            )
+            # Ready-to-withdraw funding last so repayments cannot drain it.
+            self._move(
+                user,
+                funded.funded_amount_cents,
+                BalanceTransaction.Type.FUNDING,
+                now - timedelta(days=7),
+                f"Invoice funding {funded.code}",
+                f"{slug}-fund-02",
+                invoice=funded,
+                pool=pool,
                 stats=stats,
             )
 

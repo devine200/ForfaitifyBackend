@@ -25,6 +25,9 @@ class PaymentIntent(UUIDModel):
         DEPOSIT = "deposit", "Deposit"
         WITHDRAWAL = "withdrawal", "Withdrawal"
         INVOICE_PAYOUT = "invoice_payout", "Invoice payout"
+        REPAYMENT = "repayment", "Invoice repayment"
+        INVOICE_FUND = "invoice_fund", "Invoice fund"
+        BUYER_SETTLEMENT = "buyer_settle", "Buyer settlement"
 
     class Status(models.TextChoices):
         PENDING = "pending", "Pending"
@@ -70,6 +73,8 @@ class PaymentIntent(UUIDModel):
     )
     idempotency_key = models.CharField(max_length=128, unique=True, null=True, blank=True)
     settled_at = models.DateTimeField(null=True, blank=True)
+    # AUDIT-016: checkout/hold lifetime; beat expires stale PENDING rows.
+    expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
     meta = models.JSONField(default=dict, blank=True)
 
     class Meta:

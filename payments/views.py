@@ -1,3 +1,5 @@
+import json
+
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
@@ -14,6 +16,7 @@ from balances.services import (
     try_auto_repay_after_credit,
 )
 from common.permissions import HasApprovedActorVerification, IsAdmin, IsMerchantOrInvestor
+from common.runtime import allow_simulate_settle, runtime_public_dict
 from notifications.emit import emit
 from notifications.formatting import format_usd
 from notifications.keys import key, money_actor_keys, role_dashboard
@@ -25,6 +28,7 @@ from payments.serializers import (
     PayoutMethodSerializer,
     WithdrawalSerializer,
 )
+from payments.expiry import intent_expiry_at, is_expired
 from utils import payments as payment_util
 
 
@@ -132,6 +136,88 @@ def _settle_deposit(intent: PaymentIntent, *, role: str | None = None) -> None:
     try_auto_repay_after_credit(intent.user)
 
 
+def _settle_invoice_repayment(intent: PaymentIntent) -> None:
+    """Apply a successful processor payment against the linked invoice (no wallet credit)."""
+    from invoices.services import repay_invoice
+
+    if not intent.invoice_id:
+        raise ValueError("Repayment intent is missing invoice.")
+    if intent.status != PaymentIntent.Status.SUCCESSFUL:
+        intent.status = PaymentIntent.Status.SUCCESSFUL
+        intent.settled_at = timezone.now()
+        intent.save(update_fields=["status", "settled_at", "updated_at"])
+    repay_invoice(
+        intent.invoice,
+        intent.amount_cents,
+        from_wallet=False,
+        payment_intent=intent,
+        idempotency_key=f"repay-pi-{intent.id}",
+    )
+
+
+def _settle_buyer_settlement(intent: PaymentIntent) -> None:
+    """Apply buyer face payment: clear financing debt, credit merchant residual."""
+    from rest_framework.exceptions import ValidationError
+
+    from invoices.services import settle_buyer_payment
+
+    if not intent.invoice_id:
+        raise ValueError("Buyer settlement intent is missing invoice.")
+    try:
+        settle_buyer_payment(intent.invoice, intent.amount_cents, payment_intent=intent)
+    except ValidationError as exc:
+        detail = getattr(exc, "detail", None)
+        code = None
+        if isinstance(detail, dict):
+            code = detail.get("code")
+        if code == "debt_not_repayable":
+            # AUDIT-012: leave capture unsettled until financing is repayable.
+            if intent.status != PaymentIntent.Status.PENDING:
+                intent.status = PaymentIntent.Status.PENDING
+                intent.settled_at = None
+                intent.save(update_fields=["status", "settled_at", "updated_at"])
+            return
+        raise
+    if intent.status != PaymentIntent.Status.SUCCESSFUL:
+        intent.status = PaymentIntent.Status.SUCCESSFUL
+        intent.settled_at = timezone.now()
+        intent.save(update_fields=["status", "settled_at", "updated_at"])
+
+
+@transaction.atomic
+def _settle_invoice_fund(intent: PaymentIntent) -> None:
+    """Settle owner checkout for a manual-pool invoice (no pool capital held)."""
+    from invoices.models import Invoice
+    from invoices.services import fund_invoice_direct
+
+    intent = PaymentIntent.objects.select_for_update().get(pk=intent.pk)
+    if intent.status == PaymentIntent.Status.SUCCESSFUL:
+        return
+    if intent.status == PaymentIntent.Status.EXPIRED:
+        raise ValueError("Intent expired.")
+    if not intent.invoice_id:
+        raise ValueError("Invoice fund intent is missing invoice.")
+    investor = getattr(intent.user, "investor_profile", None)
+    if investor is None:
+        raise ValueError("Invoice fund intent user has no investor profile.")
+
+    invoice = Invoice.objects.select_for_update().get(pk=intent.invoice_id)
+    if (invoice.funded_amount_cents or 0) > 0:
+        # AUDIT-023: duplicate capture — reject for ops/manual refund; do not mark successful.
+        meta = dict(intent.meta or {})
+        meta["reject_reason"] = "already_funded_duplicate_capture"
+        intent.status = PaymentIntent.Status.REJECTED
+        intent.meta = meta
+        intent.save(update_fields=["status", "meta", "updated_at"])
+        return
+
+    # AUDIT-023: SUCCESSFUL only after funding commits.
+    fund_invoice_direct(invoice, investor)
+    intent.status = PaymentIntent.Status.SUCCESSFUL
+    intent.settled_at = timezone.now()
+    intent.save(update_fields=["status", "settled_at", "updated_at"])
+
+
 def _approve_payout_intent(intent: PaymentIntent) -> PaymentIntent:
     """Admin approve → processor transfer → release hold (and settle invoice if any)."""
     if intent.status != PaymentIntent.Status.PENDING:
@@ -203,14 +289,28 @@ class DepositView(APIView):
     permission_classes = [IsMerchantOrInvestor, HasApprovedActorVerification]
 
     def post(self, request):
+        from payments.idempotency import (
+            create_payment_intent,
+            existing_intent_response,
+            resolve_idempotency_key,
+        )
+
         ser = DepositSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         amount = ser.validated_data["amount_cents"]
-        idem = ser.validated_data.get("idempotency_key") or request.headers.get("Idempotency-Key")
-        if idem:
-            existing = PaymentIntent.objects.filter(idempotency_key=idem).first()
-            if existing:
-                return Response(PaymentIntentSerializer(existing).data)
+        idem = resolve_idempotency_key(
+            request, ser.validated_data.get("idempotency_key")
+        )
+        if not idem:
+            return Response(
+                {"detail": "Idempotency-Key header or body field is required."},
+                status=400,
+            )
+        prior = existing_intent_response(
+            idem, user_id=request.user.id, amount_cents=amount
+        )
+        if prior is not None:
+            return prior
 
         result = payment_util.create_deposit(
             str(request.user.id),
@@ -219,8 +319,13 @@ class DepositView(APIView):
             idempotency_key=idem,
             customer_email=getattr(request.user, "email", None),
         )
+        if not result.success or result.status == "rejected":
+            return Response(
+                {"detail": result.message or "Deposit could not be created."},
+                status=400,
+            )
         meta = dict(result.raw or {})
-        intent = PaymentIntent.objects.create(
+        intent, existed = create_payment_intent(
             user=request.user,
             kind=PaymentIntent.Kind.DEPOSIT,
             amount_cents=amount,
@@ -230,10 +335,13 @@ class DepositView(APIView):
             else PaymentIntent.Status.PENDING,
             processor=result.processor,
             processor_ref=result.processor_ref,
-            idempotency_key=idem or None,
+            idempotency_key=idem,
             settled_at=timezone.now() if result.status == "successful" else None,
+            expires_at=intent_expiry_at(PaymentIntent.Kind.DEPOSIT),
             meta=meta,
         )
+        if existed:
+            return Response(PaymentIntentSerializer(intent).data)
         if result.checkout_url or result.status == "pending":
             base = settings.FRONTEND_BASE_URL.rstrip("/")
             meta["checkout_url"] = (
@@ -243,6 +351,11 @@ class DepositView(APIView):
             if "payment=" not in meta["checkout_url"]:
                 sep = "&" if "?" in meta["checkout_url"] else "?"
                 meta["checkout_url"] = f"{meta['checkout_url']}{sep}payment={intent.id}"
+            if "ref=" not in meta["checkout_url"]:
+                sep = "&" if "?" in meta["checkout_url"] else "?"
+                meta["checkout_url"] = (
+                    f"{meta['checkout_url']}{sep}ref={intent.processor_ref}"
+                )
             intent.meta = meta
             intent.save(update_fields=["meta", "updated_at"])
         if result.status == "successful":
@@ -255,6 +368,12 @@ class WithdrawalView(APIView):
 
     @transaction.atomic
     def post(self, request):
+        from payments.idempotency import (
+            create_payment_intent,
+            existing_intent_response,
+            resolve_idempotency_key,
+        )
+
         ser = WithdrawalSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         amount = ser.validated_data["amount_cents"]
@@ -263,12 +382,19 @@ class WithdrawalView(APIView):
         ).first()
         if not method:
             return Response({"detail": "Payout method not found."}, status=404)
-        idem = ser.validated_data.get("idempotency_key") or request.headers.get("Idempotency-Key")
+        idem = resolve_idempotency_key(
+            request, ser.validated_data.get("idempotency_key")
+        )
         if not idem:
-            return Response({"detail": "Idempotency-Key header or body field is required."}, status=400)
-        existing = PaymentIntent.objects.filter(idempotency_key=idem).first()
-        if existing:
-            return Response(PaymentIntentSerializer(existing).data)
+            return Response(
+                {"detail": "Idempotency-Key header or body field is required."},
+                status=400,
+            )
+        prior = existing_intent_response(
+            idem, user_id=request.user.id, amount_cents=amount
+        )
+        if prior is not None:
+            return prior
 
         from admin_ops.fees import bps_of, current_fees
         from balances.services import merchant_unrestricted_available_cents, record_fee
@@ -298,7 +424,7 @@ class WithdrawalView(APIView):
             currency=settings.DEFAULT_CURRENCY,
             idempotency_key=idem,
         )
-        intent = PaymentIntent.objects.create(
+        intent, existed = create_payment_intent(
             user=request.user,
             kind=PaymentIntent.Kind.WITHDRAWAL,
             amount_cents=amount,
@@ -309,8 +435,15 @@ class WithdrawalView(APIView):
             payout_method=method,
             requires_admin_review=True,
             idempotency_key=idem,
-            meta={**(result.raw or {}), "withdrawal_fee_cents": fee_cents},
+            expires_at=intent_expiry_at(PaymentIntent.Kind.WITHDRAWAL),
+            meta={
+                **(result.raw or {}),
+                "withdrawal_fee_cents": fee_cents,
+                "total_debit_cents": total_debit,
+            },
         )
+        if existed:
+            return Response(PaymentIntentSerializer(intent).data)
         debit_available(
             request.user,
             amount,
@@ -319,8 +452,10 @@ class WithdrawalView(APIView):
             hold=True,
             payment_intent=intent,
             idempotency_key=f"wdr-hold-{intent.id}",
+            ceiling_cents=unrestricted,
         )
         if fee_cents:
+            # After amount hold, fee must fit in remaining unrestricted.
             record_fee(
                 request.user,
                 fee_cents,
@@ -328,6 +463,7 @@ class WithdrawalView(APIView):
                 payment_intent=intent,
                 idempotency_key=f"wdr-fee-{intent.id}",
                 debit=True,
+                ceiling_cents=max(0, unrestricted - amount),
             )
         _emit_withdrawal_submitted(request.user, intent, ser.validated_data.get("role"))
         return Response(PaymentIntentSerializer(intent).data, status=status.HTTP_201_CREATED)
@@ -343,6 +479,83 @@ class PaymentDetailView(generics.RetrieveAPIView):
         return qs.filter(user=self.request.user)
 
 
+def _resolve_intent_for_webhook(processor_ref: str) -> PaymentIntent | None:
+    intent = PaymentIntent.objects.filter(processor_ref=processor_ref).first()
+    if intent or not processor_ref:
+        return intent
+    base = processor_ref.removesuffix("_xfer")
+    intent = PaymentIntent.objects.filter(processor_ref=base).first()
+    if intent:
+        return intent
+    return PaymentIntent.objects.filter(meta__transfer_ref=processor_ref).first()
+
+
+def _apply_webhook_event(intent: PaymentIntent, event: payment_util.WebhookEvent) -> None:
+    """Mutate ledger/intent for a verified webhook event. Caller holds the row lock."""
+    if intent.status == PaymentIntent.Status.EXPIRED or is_expired(intent):
+        if intent.status != PaymentIntent.Status.EXPIRED:
+            intent.status = PaymentIntent.Status.EXPIRED
+            intent.save(update_fields=["status", "updated_at"])
+        return
+    if event.status == "successful":
+        if intent.kind == PaymentIntent.Kind.DEPOSIT:
+            _settle_deposit(intent)
+        elif intent.kind == PaymentIntent.Kind.REPAYMENT:
+            _settle_invoice_repayment(intent)
+        elif intent.kind == PaymentIntent.Kind.BUYER_SETTLEMENT:
+            _settle_buyer_settlement(intent)
+        elif intent.kind == PaymentIntent.Kind.INVOICE_FUND:
+            if intent.status != PaymentIntent.Status.SUCCESSFUL:
+                _settle_invoice_fund(intent)
+        elif intent.kind in (
+            PaymentIntent.Kind.WITHDRAWAL,
+            PaymentIntent.Kind.INVOICE_PAYOUT,
+        ):
+            if intent.requires_admin_review and intent.admin_decision != PaymentIntent.AdminDecision.APPROVE:
+                return
+            if intent.status in (
+                PaymentIntent.Status.PENDING,
+                PaymentIntent.Status.PROCESSING,
+            ):
+                intent.status = PaymentIntent.Status.SUCCESSFUL
+                intent.settled_at = timezone.now()
+                intent.save(update_fields=["status", "settled_at", "updated_at"])
+                release_hold_for_intent(intent)
+                if intent.kind == PaymentIntent.Kind.INVOICE_PAYOUT and intent.invoice_id:
+                    from invoices.services import mark_invoice_payout_settled
+
+                    mark_invoice_payout_settled(intent.invoice)
+                _emit_withdrawal_decided(intent.user, intent, approved=True)
+        return
+
+    if event.status != "rejected":
+        return
+
+    if intent.kind in (
+        PaymentIntent.Kind.DEPOSIT,
+        PaymentIntent.Kind.REPAYMENT,
+        PaymentIntent.Kind.BUYER_SETTLEMENT,
+        PaymentIntent.Kind.INVOICE_FUND,
+    ) and intent.status != PaymentIntent.Status.SUCCESSFUL:
+        intent.status = PaymentIntent.Status.REJECTED
+        intent.save(update_fields=["status", "updated_at"])
+    elif intent.kind in (
+        PaymentIntent.Kind.WITHDRAWAL,
+        PaymentIntent.Kind.INVOICE_PAYOUT,
+    ) and intent.status in (
+        PaymentIntent.Status.PENDING,
+        PaymentIntent.Status.PROCESSING,
+    ):
+        intent.status = PaymentIntent.Status.REJECTED
+        intent.save(update_fields=["status", "updated_at"])
+        reject_hold_for_intent(intent)
+        if intent.kind == PaymentIntent.Kind.INVOICE_PAYOUT and intent.invoice_id:
+            from invoices.services import mark_invoice_payout_failed
+
+            mark_invoice_payout_failed(intent.invoice)
+        _emit_withdrawal_decided(intent.user, intent, approved=False)
+
+
 class PaymentsWebhookView(APIView):
     permission_classes = [permissions.AllowAny]
 
@@ -351,64 +564,102 @@ class PaymentsWebhookView(APIView):
         headers = {k: v for k, v in request.headers.items()}
         if not payment_util.verify_webhook_signature(headers, body):
             return Response({"detail": "Invalid signature."}, status=401)
-        event = payment_util.parse_webhook(headers, body)
-        intent = PaymentIntent.objects.filter(processor_ref=event.processor_ref).first()
-        if not intent and event.processor_ref:
-            # Transfer refs are often `{original}_xfer`
-            base = event.processor_ref.removesuffix("_xfer")
-            intent = PaymentIntent.objects.filter(processor_ref=base).first()
-            if not intent:
-                intent = PaymentIntent.objects.filter(meta__transfer_ref=event.processor_ref).first()
+        try:
+            event = payment_util.parse_webhook(headers, body)
+        except (ValueError, json.JSONDecodeError) as exc:
+            return Response({"detail": f"Unusable webhook: {exc}"}, status=400)
+
+        intent = _resolve_intent_for_webhook(event.processor_ref)
         if not intent:
             return Response({"ok": True, "detail": "unknown_ref"})
 
-        if event.amount_cents is not None and event.amount_cents != intent.amount_cents:
+        if event.status == "successful":
+            if event.amount_cents is None:
+                return Response({"detail": "Amount is required."}, status=400)
+            if int(event.amount_cents) != int(intent.amount_cents):
+                return Response({"detail": "Amount mismatch."}, status=400)
+            if not event.currency or str(event.currency).upper() != str(intent.currency).upper():
+                return Response({"detail": "Currency mismatch."}, status=400)
+        elif event.amount_cents is not None and int(event.amount_cents) != int(intent.amount_cents):
             return Response({"detail": "Amount mismatch."}, status=400)
-        if event.currency and str(event.currency).upper() != str(intent.currency).upper():
+        elif event.currency and str(event.currency).upper() != str(intent.currency).upper():
             return Response({"detail": "Currency mismatch."}, status=400)
 
         with transaction.atomic():
             intent = PaymentIntent.objects.select_for_update().get(pk=intent.pk)
-            if event.status == "successful":
-                if intent.kind == PaymentIntent.Kind.DEPOSIT:
-                    _settle_deposit(intent)
-                elif intent.kind in (
-                    PaymentIntent.Kind.WITHDRAWAL,
-                    PaymentIntent.Kind.INVOICE_PAYOUT,
-                ):
-                    if intent.status in (
-                        PaymentIntent.Status.PENDING,
-                        PaymentIntent.Status.PROCESSING,
-                    ):
-                        intent.status = PaymentIntent.Status.SUCCESSFUL
-                        intent.settled_at = timezone.now()
-                        intent.save(update_fields=["status", "settled_at", "updated_at"])
-                        release_hold_for_intent(intent)
-                        if intent.kind == PaymentIntent.Kind.INVOICE_PAYOUT and intent.invoice_id:
-                            from invoices.services import mark_invoice_payout_settled
-
-                            mark_invoice_payout_settled(intent.invoice)
-                        _emit_withdrawal_decided(intent.user, intent, approved=True)
-            elif event.status == "rejected":
-                if intent.kind == PaymentIntent.Kind.DEPOSIT and intent.status != PaymentIntent.Status.SUCCESSFUL:
-                    intent.status = PaymentIntent.Status.REJECTED
-                    intent.save(update_fields=["status", "updated_at"])
-                elif intent.kind in (
-                    PaymentIntent.Kind.WITHDRAWAL,
-                    PaymentIntent.Kind.INVOICE_PAYOUT,
-                ) and intent.status in (
-                    PaymentIntent.Status.PENDING,
-                    PaymentIntent.Status.PROCESSING,
-                ):
-                    intent.status = PaymentIntent.Status.REJECTED
-                    intent.save(update_fields=["status", "updated_at"])
-                    reject_hold_for_intent(intent)
-                    if intent.kind == PaymentIntent.Kind.INVOICE_PAYOUT and intent.invoice_id:
-                        from invoices.services import mark_invoice_payout_failed
-
-                        mark_invoice_payout_failed(intent.invoice)
-                    _emit_withdrawal_decided(intent.user, intent, approved=False)
+            _apply_webhook_event(intent, event)
         return Response({"ok": True})
+
+
+class PaymentSimulateSettleView(APIView):
+    """
+    Test-mode only: fire a signed dummy webhook for the caller's pending intent.
+    Goes through the same verify → parse → amount → settle path as a real processor.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        if not allow_simulate_settle():
+            return Response(
+                {"detail": "Simulate settle is only available in test mode with dummy processor."},
+                status=404,
+            )
+        intent = PaymentIntent.objects.filter(pk=pk).first()
+        if not intent:
+            return Response({"detail": "Not found."}, status=404)
+        is_owner = intent.user_id == request.user.id
+        is_admin = getattr(request.user, "is_admin", False)
+        if not is_owner and not is_admin:
+            return Response({"detail": "Not found."}, status=404)
+        if intent.processor != "dummy":
+            return Response({"detail": "Only dummy intents can be simulate-settled."}, status=400)
+        if intent.status == PaymentIntent.Status.SUCCESSFUL:
+            return Response(PaymentIntentSerializer(intent).data)
+        if intent.status == PaymentIntent.Status.EXPIRED or is_expired(intent):
+            return Response({"detail": "Intent expired.", "code": "intent_expired"}, status=400)
+        if intent.status not in (
+            PaymentIntent.Status.PENDING,
+            PaymentIntent.Status.PROCESSING,
+        ):
+            return Response({"detail": f"Intent status is {intent.status}."}, status=400)
+
+        body, headers = payment_util.build_signed_dummy_webhook_body(
+            processor_ref=intent.processor_ref,
+            amount_cents=intent.amount_cents,
+            currency=intent.currency,
+            status="successful",
+        )
+        if not payment_util.verify_webhook_signature(headers, body):
+            return Response({"detail": "Internal signature failed."}, status=500)
+        try:
+            event = payment_util.parse_webhook(headers, body)
+        except (ValueError, json.JSONDecodeError) as exc:
+            return Response({"detail": str(exc)}, status=400)
+
+        with transaction.atomic():
+            locked = PaymentIntent.objects.select_for_update().get(pk=intent.pk)
+            if locked.status == PaymentIntent.Status.SUCCESSFUL:
+                return Response(PaymentIntentSerializer(locked).data)
+            _apply_webhook_event(locked, event)
+            locked.refresh_from_db()
+            meta = dict(locked.meta or {})
+            meta["simulated_settle"] = True
+            meta["settlement_path"] = "checkout_webhook"
+            locked.meta = meta
+            locked.save(update_fields=["meta", "updated_at"])
+
+        locked.refresh_from_db()
+        return Response(PaymentIntentSerializer(locked).data)
+
+
+class RuntimeConfigView(APIView):
+    """Public runtime flags for SPA visibility (no secrets)."""
+
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        return Response(runtime_public_dict())
 
 
 class AdminLedgerListView(generics.ListAPIView):

@@ -30,6 +30,7 @@ class PoolSerializer(serializers.ModelSerializer):
     my_earnings_cents = serializers.SerializerMethodField()
     my_pending_returns_cents = serializers.SerializerMethodField()
     pending_returns_cents = serializers.SerializerMethodField()
+    returns_distributed_cents = serializers.SerializerMethodField()
     repayment_success_pct = serializers.SerializerMethodField()
     interest_series = serializers.SerializerMethodField()
 
@@ -63,10 +64,22 @@ class PoolSerializer(serializers.ModelSerializer):
             "my_earnings_cents",
             "my_pending_returns_cents",
             "pending_returns_cents",
+            "returns_distributed_cents",
             "repayment_success_pct",
             "interest_series",
             "created_at",
         )
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # Custom pools often omit target_return_bps — derive from loan tiers so UIs stay consistent.
+        if data.get("target_return_bps") is None:
+            tiers = data.get("loan_tiers") or []
+            if tiers:
+                data["target_return_bps"] = round(
+                    sum(int(t.get("interest_bps") or 0) for t in tiers) / len(tiers)
+                )
+        return data
 
     def get_current_epoch(self, obj):
         epoch = obj.epochs.exclude(state="closed").order_by("-index").first()
@@ -171,6 +184,11 @@ class PoolSerializer(serializers.ModelSerializer):
             ).aggregate(s=Sum("amount_cents"))["s"]
             or 0
         )
+
+    def get_returns_distributed_cents(self, obj):
+        from balances.activity import return_queryset
+
+        return return_queryset().filter(pool=obj).aggregate(s=Sum("amount_cents"))["s"] or 0
 
     def get_repayment_success_pct(self, obj):
         from invoices.models import Invoice

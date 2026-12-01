@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from notifications.formatting import format_ngn
+
 
 def _money(cents) -> str:
     if cents is None:
         return ""
     try:
-        return f"${int(cents) / 100:,.2f}"
+        return format_ngn(int(cents))
     except (TypeError, ValueError):
         return str(cents)
 
@@ -157,6 +159,67 @@ def compose(event_type: str, ctx: dict) -> dict | None:
             "why": "You are receiving this because a repayment was posted on your invoice.",
         }
 
+    if event_type in ("invoice.repayment.reminder", "invoice.repayment.overdue"):
+        due = _first(ctx, "due_date")
+        late_bps = ctx.get("lateness_fee_bps")
+        late_label = f"{int(late_bps) / 100:.2f}%" if late_bps is not None else "the configured rate"
+        overdue = event_type.endswith("overdue")
+        return {
+            "subject": (
+                f"Overdue: repay {invoice}" if overdue else f"Reminder: repay {invoice}"
+            )
+            if invoice
+            else ("Invoice repayment overdue" if overdue else "Invoice repayment reminder"),
+            "preheader": f"Outstanding {outstanding}." if outstanding else "A financed invoice needs repayment.",
+            "eyebrow": "Repayment",
+            "headline": "Repayment is overdue" if overdue else "Upcoming invoice repayment",
+            "body": (
+                f"{'This invoice is past due. ' if overdue else ''}"
+                f"Outstanding balance is {outstanding or 'available on the invoice'}"
+                f"{f' and due on {due}' if due else ''}. "
+                f"A lateness fee of {late_label} of outstanding principal accrues for each late month. "
+                "Please repay promptly or share the buyer settlement link so the buyer can pay the face amount."
+            ),
+            "facts": [
+                pair
+                for pair in [
+                    ("Invoice", invoice),
+                    ("Outstanding", outstanding),
+                    ("Due date", due),
+                    ("Lateness fee", late_label),
+                ]
+                if pair[1]
+            ],
+            "cta_label": "Open the invoice",
+            "why": "You are receiving this because you own or co-signed a financed invoice with an open balance.",
+        }
+
+    if event_type == "invoice.buyer_settled":
+        residual = ctx.get("residual_label") or _money(ctx.get("residual_cents"))
+        return {
+            "subject": f"Buyer paid {invoice}" if invoice else "Buyer settlement received",
+            "preheader": f"{amount} received for the invoice face.",
+            "eyebrow": "Buyer settlement",
+            "headline": "The buyer paid the invoice",
+            "body": (
+                f"We received {amount} for {invoice or 'your invoice'}. "
+                "Financing debt was applied first; "
+                f"{residual or 'any remainder'} was credited to your merchant balance as residual."
+            ),
+            "facts": [
+                pair
+                for pair in [
+                    ("Invoice", invoice),
+                    ("Amount received", amount),
+                    ("Residual", residual),
+                    ("Outstanding", outstanding),
+                ]
+                if pair[1]
+            ],
+            "cta_label": "View the invoice",
+            "why": "You are receiving this because a buyer settlement was posted on your invoice.",
+        }
+
     if event_type == "cosign.invite.sent":
         who = inviter or "A merchant"
         return {
@@ -303,6 +366,91 @@ def compose(event_type: str, ctx: dict) -> dict | None:
             "facts": [pair for pair in [("Pool", pool), ("Epoch", epoch), ("Stage", state)] if pair[1]],
             "cta_label": "View the pool",
             "why": "You are receiving this because a pool you are invested in changed epoch.",
+        }
+
+    if event_type == "kyc.status.changed":
+        kind = _first(ctx, "verification_kind", default="verification").upper()
+        label = "KYB" if kind.lower() == "kyb" else "KYC"
+        decision = _first(ctx, "decision", "admin_status").lower()
+        reason = _first(ctx, "reason", "admin_notes")
+        approved = decision == "approved"
+        if approved:
+            return {
+                "subject": f"Your {label} was approved",
+                "preheader": f"You can continue using Forfaitify with an approved {label}.",
+                "eyebrow": label,
+                "headline": f"Your {label} was approved",
+                "body": (
+                    f"An admin approved your {label}. "
+                    "You can continue financing or investing with the features that require verification."
+                ),
+                "facts": [("Verification", label), ("Decision", "Approved")],
+                "cta_label": "Open settings",
+                "why": f"You are receiving this because your {label} status was updated.",
+            }
+        return {
+            "subject": f"Your {label} was rejected",
+            "preheader": "Review the reason and update your submission if needed.",
+            "eyebrow": label,
+            "headline": f"Your {label} was rejected",
+            "body": (
+                f"An admin rejected your {label}."
+                + (f" Reason: {reason}." if reason else " Open settings for next steps.")
+            ),
+            "facts": [pair for pair in [("Verification", label), ("Decision", "Rejected"), ("Reason", reason)] if pair[1]],
+            "cta_label": "Open settings",
+            "why": f"You are receiving this because your {label} status was updated.",
+        }
+
+    if event_type == "invoice.reviewed":
+        decision = _first(ctx, "decision").lower()
+        reason = _first(ctx, "reason", "rejection_reason")
+        approved = decision in ("approve", "approved")
+        if approved:
+            return {
+                "subject": f"{invoice} was approved for funding" if invoice else "Your invoice was approved",
+                "preheader": "Your receivable is moving into the funding stage.",
+                "eyebrow": "Invoice review",
+                "headline": "Your invoice was approved",
+                "body": (
+                    f"An admin approved {invoice or 'your invoice'}. "
+                    "It can now move through funding on the selected pool."
+                ),
+                "facts": [pair for pair in [("Invoice", invoice), ("Decision", "Approved"), ("Pool", pool)] if pair[1]],
+                "cta_label": "View the invoice",
+                "why": "You are receiving this because an admin reviewed your invoice.",
+            }
+        return {
+            "subject": f"{invoice} was rejected" if invoice else "Your invoice was rejected",
+            "preheader": "Review the reason and update your submission if needed.",
+            "eyebrow": "Invoice review",
+            "headline": "Your invoice was rejected",
+            "body": (
+                f"An admin rejected {invoice or 'your invoice'}."
+                + (f" Reason: {reason}." if reason else " Open the invoice for next steps.")
+            ),
+            "facts": [pair for pair in [("Invoice", invoice), ("Decision", "Rejected"), ("Reason", reason)] if pair[1]],
+            "cta_label": "View the invoice",
+            "why": "You are receiving this because an admin reviewed your invoice.",
+        }
+
+    if event_type == "auth.session.new_device":
+        device = _first(ctx, "device_label", "device")
+        ip = _first(ctx, "ip")
+        when = _first(ctx, "signed_in_at", "when")
+        return {
+            "subject": "New sign-in to your Forfaitify account",
+            "preheader": "If this was you, no action is needed.",
+            "eyebrow": "Security",
+            "headline": "We noticed a sign-in from another device",
+            "body": (
+                "Someone signed in to your Forfaitify account from a device we have not seen before. "
+                "If this was you, you can ignore this message. "
+                "If it was not you, change your password and revoke other sessions in settings."
+            ),
+            "facts": [pair for pair in [("Device", device[:120] if device else ""), ("IP", ip), ("When", when)] if pair[1]],
+            "cta_label": "Review sessions",
+            "why": "You are receiving this because a new device signed in to your account.",
         }
 
     return None

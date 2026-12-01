@@ -2,7 +2,13 @@ from rest_framework import generics, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from common.permissions import HasApprovedKyc, IsAdmin, IsInvestor
+from common.permissions import (
+    HasAdminCapability,
+    HasApprovedKyc,
+    IsAdmin,
+    IsInvestor,
+    user_has_admin_capability,
+)
 from pools.models import Pool, PoolLoanTier, PoolWithdrawalRequest
 from pools.serializers import (
     AdminPoolCreateSerializer,
@@ -31,6 +37,15 @@ def _replace_tiers(pool, tiers_data):
         return
     pool.loan_tiers.all().delete()
     _create_tiers(pool, tiers_data)
+
+
+def _target_return_from_tiers(explicit_bps, tiers_data):
+    if explicit_bps is not None:
+        return explicit_bps
+    tiers = list(tiers_data or [])
+    if not tiers:
+        return None
+    return round(sum(int(t.get("interest_bps") or 0) for t in tiers) / len(tiers))
 
 
 def _can_access_private_pool(user, pool: Pool) -> bool:
@@ -107,7 +122,7 @@ class CustomPoolCreateView(APIView):
             auto_funding=auto_funding,
             allow_public=allow_public,
             min_deposit_cents=data.get("min_deposit_cents", 10000),
-            target_return_bps=data.get("target_return_bps"),
+            target_return_bps=_target_return_from_tiers(data.get("target_return_bps"), tiers),
             strategy=data.get("strategy", ""),
         )
         _create_tiers(pool, tiers)
@@ -145,6 +160,10 @@ class CustomPoolUpdateView(APIView):
             pool.exposure_limit_percent = data["exposure_limit_percent"]
         if pool.auto_funding is False:
             pool.allow_public = False
+        if "target_return_bps" not in data and tiers is not None:
+            derived = _target_return_from_tiers(None, tiers)
+            if derived is not None:
+                pool.target_return_bps = derived
         pool.save()
         _replace_tiers(pool, tiers)
         return Response(PoolSerializer(pool, context={"request": request}).data)
@@ -168,7 +187,7 @@ class AdminPoolCreateView(APIView):
             industries=data.get("industries", []),
             min_deposit_cents=data.get("min_deposit_cents", 10000),
             target_size_cents=data.get("target_size_cents"),
-            target_return_bps=data.get("target_return_bps"),
+            target_return_bps=_target_return_from_tiers(data.get("target_return_bps"), tiers),
             strategy=data.get("strategy", ""),
             exposure_limit_percent=data.get("exposure_limit_percent", 15),
             auto_funding=auto_funding,
@@ -206,6 +225,10 @@ class AdminPoolUpdateView(APIView):
             pool.status = request.data["status"]
         if pool.auto_funding is False:
             pool.allow_public = False
+        if "target_return_bps" not in data and tiers is not None:
+            derived = _target_return_from_tiers(None, tiers)
+            if derived is not None:
+                pool.target_return_bps = derived
         pool.save()
         _replace_tiers(pool, tiers)
         return Response(PoolSerializer(pool, context={"request": request}).data)
@@ -234,7 +257,14 @@ class PoolDepositView(APIView):
                 {"detail": "This pool is invite-only and not open for public investment."},
                 status=403,
             )
-        idem = ser.validated_data.get("idempotency_key") or request.headers.get("Idempotency-Key")
+        idem = (
+            ser.validated_data.get("idempotency_key") or request.headers.get("Idempotency-Key") or ""
+        ).strip()
+        if not idem:
+            return Response(
+                {"detail": "Idempotency-Key header or body field is required."},
+                status=400,
+            )
         position = deposit_into_pool(
             pool,
             request.user.investor_profile,
@@ -254,6 +284,14 @@ class PoolWithdrawalCreateView(APIView):
         ser = AmountSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         pool = Pool.objects.get(pk=pk)
+        if not pool.auto_funding:
+            return Response(
+                {
+                    "detail": "Manual pools do not hold capital to withdraw.",
+                    "code": "manual_pool_no_withdrawal",
+                },
+                status=400,
+            )
         req = request_pool_withdrawal(
             pool,
             request.user.investor_profile,
@@ -263,22 +301,22 @@ class PoolWithdrawalCreateView(APIView):
 
 
 class PoolWithdrawalListView(generics.ListAPIView):
+    """Admin-only queue of pool withdrawal requests for a pool."""
+
+    permission_classes = [IsAdmin]
     serializer_class = PoolWithdrawalSerializer
 
     def get_queryset(self):
-        qs = PoolWithdrawalRequest.objects.filter(pool_id=self.kwargs["pk"])
-        if not getattr(self.request.user, "is_admin", False):
-            if hasattr(self.request.user, "investor_profile"):
-                qs = qs.filter(investor=self.request.user.investor_profile)
-            else:
-                qs = qs.none()
-        return qs
+        return PoolWithdrawalRequest.objects.filter(pool_id=self.kwargs["pk"])
 
 
 class AdminPoolWithdrawalDecideView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("pools.withdrawals",)
 
     def post(self, request, pk):
+        if not user_has_admin_capability(request.user, "pools.withdrawals"):
+            return Response({"detail": HasAdminCapability.message}, status=403)
         ser = DecideSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         req = PoolWithdrawalRequest.objects.get(pk=pk)
@@ -287,9 +325,12 @@ class AdminPoolWithdrawalDecideView(APIView):
 
 
 class PoolWithdrawalSettleView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("pools.withdrawals",)
 
     def post(self, request, pool_id, pk):
+        if not user_has_admin_capability(request.user, "pools.withdrawals"):
+            return Response({"detail": HasAdminCapability.message}, status=403)
         req = PoolWithdrawalRequest.objects.get(pk=pk, pool_id=pool_id)
         settle_pool_withdrawal(req)
         return Response(PoolWithdrawalSerializer(req).data)

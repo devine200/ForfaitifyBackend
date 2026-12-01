@@ -21,4 +21,4 @@ ADMIN = {
 
 ALWAYS_ON = {"securityAlerts"}
 
-EMAIL_BUCKETS = frozenset({"money", "cosign", "investment"})
+EMAIL_BUCKETS = frozenset({"money", "cosign", "investment", "security"})

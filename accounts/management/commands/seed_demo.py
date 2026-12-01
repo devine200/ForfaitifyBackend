@@ -8,6 +8,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from accounts.models import InvestorProfile, MerchantProfile
+from admin_ops.models import AdminMembership, AdminRole, ROLE_CAPABILITIES, ROLE_META
 from balances.models import BalanceTransaction
 from balances.services import credit_available, debit_available, get_or_create_balance
 from cosign.models import CoSigner, CosignInvite
@@ -29,9 +30,23 @@ class Command(BaseCommand):
     @transaction.atomic
     def handle(self, *args, **options):
         now = timezone.now()
+        for slug, caps in ROLE_CAPABILITIES.items():
+            name, description = ROLE_META[slug]
+            AdminRole.objects.update_or_create(
+                slug=slug,
+                defaults={"name": name, "description": description, "capabilities": caps},
+            )
+        super_role = AdminRole.objects.get(slug="super_admin")
+        compliance_role = AdminRole.objects.get(slug="compliance")
+
         admin = self._user(
             "demo-admin@forfaitify.test",
             "Ada Okoye",
+            admin=True,
+        )
+        compliance_admin = self._user(
+            "demo-compliance@forfaitify.test",
+            "Bisi Compliance",
             admin=True,
         )
         merchant_a = self._user("demo-merchant@forfaitify.test", "Amaka Okonkwo")
@@ -39,16 +54,24 @@ class Command(BaseCommand):
         investor_a = self._user("demo-investor@forfaitify.test", "Ifeanyi Cole")
         investor_b = self._user("demo-investor-b@forfaitify.test", "Ngozi Adeyemi")
 
+        AdminMembership.objects.update_or_create(
+            user=admin, defaults={"role": super_role, "disabled_at": None}
+        )
+        AdminMembership.objects.update_or_create(
+            user=compliance_admin, defaults={"role": compliance_role, "disabled_at": None}
+        )
+
         profile_a = self._merchant(merchant_a, "Lagos Grain Co", "Agriculture", 8)
         profile_b = self._merchant(merchant_b, "Harbor Textiles", "Manufacturing", 5)
         investor_profile_a = self._investor(investor_a)
         investor_profile_b = self._investor(investor_b)
         self._kyc(admin, "")
+        self._kyc(compliance_admin, "")
         self._kyc(merchant_a, "kyb")
         self._kyc(merchant_b, "kyb")
         self._kyc(investor_a, "kyc")
         self._kyc(investor_b, "kyc")
-        for user in (admin, merchant_a, merchant_b, investor_a, investor_b):
+        for user in (admin, compliance_admin, merchant_a, merchant_b, investor_a, investor_b):
             get_or_create_balance(user)
 
         central = self._pool(
@@ -99,6 +122,27 @@ class Command(BaseCommand):
         payout_a = self._payout(merchant_a, "GTBank · Lagos Grain", "0123456789")
         self._payout(merchant_b, "Access Bank · Harbor", "9876543210")
 
+        draft = self._invoice(
+            profile_a,
+            "DEMO-INV-00",
+            "Cassava export · draft awaiting apply",
+            "Dufil Prima",
+            800_000,
+            650_000,
+            30,
+            now.date() + timedelta(days=50),
+            None,
+            None,
+            review=Invoice.ReviewStatus.DRAFT,
+            insurance=Invoice.InsuranceStatus.PENDING,
+            step=Invoice.FinanceStep.CREATED,
+            payout=Invoice.PayoutStatus.NONE,
+            repayment=Invoice.RepaymentState.NOT_STARTED,
+            display=Invoice.DisplayStatus.PENDING,
+            outstanding=0,
+            funded=0,
+            left=650_000,
+        )
         pending = self._invoice(
             profile_a,
             "DEMO-INV-01",
@@ -109,7 +153,7 @@ class Command(BaseCommand):
             30,
             now.date() + timedelta(days=40),
             tier_30,
-            None,
+            central,
             review=Invoice.ReviewStatus.PENDING_REVIEW,
             insurance=Invoice.InsuranceStatus.PENDING,
             step=Invoice.FinanceStep.CREATED,
@@ -345,17 +389,47 @@ class Command(BaseCommand):
                 "status": CoSigner.Status.PENDING,
             },
         )
+        # Dual DocuSign complete on draft (ready to apply) and pending review (ready to approve).
+        for invoice, merchant_user, cosigner_user in (
+            (draft, merchant_a, merchant_b),
+            (pending, merchant_a, merchant_b),
+            (funding, merchant_a, merchant_b),
+            (funded, merchant_a, merchant_b),
+        ):
+            CoSigner.objects.update_or_create(
+                invoice=invoice,
+                party_user=merchant_user,
+                defaults={
+                    "party_name": merchant_user.full_name,
+                    "status": CoSigner.Status.SIGNED,
+                    "signed_at": now - timedelta(days=2),
+                },
+            )
+            CoSigner.objects.update_or_create(
+                invoice=invoice,
+                party_user=cosigner_user,
+                defaults={
+                    "party_name": cosigner_user.full_name,
+                    "status": CoSigner.Status.SIGNED,
+                    "signed_at": now - timedelta(days=1),
+                },
+            )
         InvoiceDocument.objects.get_or_create(
             invoice=funding,
             name="Offtake contract.pdf",
             defaults={"visibility": InvoiceDocument.Visibility.AVAILABLE},
         )
-        for invoice in (funding, funded, withdrawn, overdue, repaid, custom_open, pending_payout):
+        for invoice in (draft, funding, funded, withdrawn, overdue, repaid, custom_open, pending_payout):
             for kind, _label in InvoiceAcknowledgement.Kind.choices:
                 InvoiceAcknowledgement.objects.get_or_create(invoice=invoice, kind=kind)
         InvoiceDocument.objects.get_or_create(
             invoice=pending,
             name="Delivery note.pdf",
+            defaults={"visibility": InvoiceDocument.Visibility.AVAILABLE},
+        )
+        InvoiceDocument.objects.get_or_create(
+            invoice=draft,
+            name="Cassava packing list.pdf",
             defaults={"visibility": InvoiceDocument.Visibility.AVAILABLE},
         )
 
@@ -444,16 +518,8 @@ class Command(BaseCommand):
         self._pending_return(investor_a, 15_000, central, "demo-return-a-pending")
 
         self._deposit(merchant_a, 500_000, now - timedelta(days=60), None, "demo-dep-m-old")
-        self._move(
-            merchant_a,
-            funded.funded_amount_cents,
-            BalanceTransaction.Type.FUNDING,
-            now - timedelta(days=6),
-            f"Invoice funding {funded.code}",
-            "demo-fund-03",
-            invoice=funded,
-            pool=central,
-        )
+        # Historical invoices: withdraw funding, then deposit working capital before repayments
+        # so they never spend undrawn credits that belong to ready-to-withdraw invoices.
         self._move(
             merchant_a,
             withdrawn.funded_amount_cents,
@@ -465,6 +531,7 @@ class Command(BaseCommand):
             pool=central,
         )
         self._withdraw(merchant_a, withdrawn.funded_amount_cents, now - timedelta(days=27), "demo-wd-m-04", payout_a)
+        self._deposit(merchant_a, 395_000, now - timedelta(days=21), None, "demo-dep-repay-04")
         self._move(
             merchant_a,
             395_000,
@@ -486,6 +553,7 @@ class Command(BaseCommand):
             pool=central,
         )
         self._withdraw(merchant_a, overdue.funded_amount_cents, now - timedelta(days=48), "demo-wd-m-05", payout_a)
+        self._deposit(merchant_a, 130_000, now - timedelta(days=11), None, "demo-dep-repay-05")
         self._move(
             merchant_a,
             130_000,
@@ -507,6 +575,13 @@ class Command(BaseCommand):
             pool=central,
         )
         self._withdraw(merchant_a, repaid.funded_amount_cents, now - timedelta(days=54), "demo-wd-m-06", payout_a)
+        self._deposit(
+            merchant_a,
+            repaid.repayment_amount_cents + 8_000,
+            now - timedelta(days=22),
+            None,
+            "demo-dep-repay-06",
+        )
         self._move(
             merchant_a,
             repaid.repayment_amount_cents,
@@ -527,10 +602,22 @@ class Command(BaseCommand):
             invoice=repaid,
             debit=True,
         )
+        # Credit ready-to-withdraw funding last so later seed activity cannot drain it.
+        self._move(
+            merchant_a,
+            funded.funded_amount_cents,
+            BalanceTransaction.Type.FUNDING,
+            now - timedelta(days=6),
+            f"Invoice funding {funded.code}",
+            "demo-fund-03",
+            invoice=funded,
+            pool=central,
+        )
         self._pending_withdrawal(merchant_b, 150_000, "demo-wd-b-review")
 
         self.stdout.write(self.style.SUCCESS("Demo data is ready. Password for every demo account: " + PASSWORD))
-        self.stdout.write("Admin     demo-admin@forfaitify.test")
+        self.stdout.write("Admin     demo-admin@forfaitify.test (Super Admin)")
+        self.stdout.write("Compliance demo-compliance@forfaitify.test")
         self.stdout.write("Merchant  demo-merchant@forfaitify.test")
         self.stdout.write("Merchant  demo-merchant-b@forfaitify.test")
         self.stdout.write("Investor  demo-investor@forfaitify.test")

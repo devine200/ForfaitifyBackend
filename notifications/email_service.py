@@ -14,6 +14,7 @@ from django.core.mail import EmailMultiAlternatives
 from django.template.loader import render_to_string
 
 from notifications.email_copy import compose
+from notifications.formatting import format_ngn
 
 logger = logging.getLogger("forfaitify.email")
 
@@ -22,6 +23,7 @@ BUCKET_TEMPLATES = {
     "money": "email/money/generic.html",
     "cosign": "email/cosign/generic.html",
     "investment": "email/investment/generic.html",
+    "security": "email/security/generic.html",
 }
 
 LOGO_PATH = Path(__file__).resolve().parent / "brand" / "logo-lockup.png"
@@ -70,9 +72,8 @@ def absolute_href(href: str) -> str:
 
 
 def format_usd(cents: int | None) -> str:
-    if cents is None:
-        return "—"
-    return f"${cents / 100:,.2f}"
+    """Format minor units as NGN. Name kept for call-site compatibility."""
+    return format_ngn(cents)
 
 
 def render_email(
@@ -88,9 +89,9 @@ def render_email(
 ) -> tuple[str, str, str]:
     extra = dict(context or {})
     if extra.get("amount_cents") is not None:
-        extra["amount_label"] = format_usd(int(extra["amount_cents"]))
+        extra["amount_label"] = format_ngn(int(extra["amount_cents"]))
     if extra.get("outstanding_cents") is not None:
-        extra["outstanding_label"] = format_usd(int(extra["outstanding_cents"]))
+        extra["outstanding_label"] = format_ngn(int(extra["outstanding_cents"]))
 
     copy = compose(event_type, extra) or {}
     default_prefs, default_support = links_for_role(role_scope or "merchant")

@@ -5,8 +5,8 @@ from django.db.models import Sum
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
-from balances.models import BalanceTransaction
-from balances.services import credit_available, debit_available
+from balances.models import Balance, BalanceTransaction
+from balances.services import credit_available, debit_available, get_or_create_balance
 from epochs.models import Epoch
 from notifications.emit import emit
 from notifications.formatting import format_usd
@@ -18,6 +18,13 @@ from pools.models import Pool, PoolPosition, PoolWithdrawalRequest
 def deposit_into_pool(pool: Pool, investor, amount_cents: int, *, idempotency_key: str | None = None):
     if pool.closed or pool.status != Pool.Status.ACTIVE:
         raise ValidationError("Pool is not accepting deposits.")
+    if not pool.auto_funding:
+        raise ValidationError(
+            {
+                "detail": "Manual pools do not hold capital. Fund matching invoices directly.",
+                "code": "manual_pool_no_deposit",
+            }
+        )
     if not pool.allow_public:
         is_owner = pool.owner_investor_id == investor.id
         has_position = PoolPosition.objects.filter(pool=pool, investor=investor).exists()
@@ -25,6 +32,21 @@ def deposit_into_pool(pool: Pool, investor, amount_cents: int, *, idempotency_ke
             raise ValidationError("This pool is invite-only and not open for public investment.")
     if amount_cents < pool.min_deposit_cents:
         raise ValidationError(f"Minimum deposit is {pool.min_deposit_cents} cents.")
+    if not idempotency_key:
+        raise ValidationError(
+            {"detail": "Idempotency-Key header or body field is required.", "code": "idempotency_required"}
+        )
+
+    # AUDIT-009: serialize on wallet, then skip principal bump when debit key already exists.
+    Balance.objects.select_for_update().get(pk=get_or_create_balance(investor.user).pk)
+    existing = BalanceTransaction.objects.filter(idempotency_key=idempotency_key).first()
+    if existing:
+        position, _ = PoolPosition.objects.select_for_update().get_or_create(
+            pool=pool,
+            investor=investor,
+            defaults={"principal_cents": 0},
+        )
+        return position
 
     debit_available(
         investor.user,
@@ -194,7 +216,10 @@ def settle_pool_withdrawal(req: PoolWithdrawalRequest) -> PoolWithdrawalRequest:
     return req
 
 
+@transaction.atomic
 def ensure_current_epoch(pool: Pool, duration_days: int = 14) -> Epoch:
+    # AUDIT-015: serialize open-epoch creation so concurrent beat ticks cannot double-open.
+    pool = Pool.objects.select_for_update().get(pk=pool.pk)
     current = pool.epochs.exclude(state=Epoch.State.CLOSED).order_by("-index").first()
     if current:
         return current

@@ -1,12 +1,16 @@
-"""DocuSign (or compatible e-sign) client. Stubbed when credentials are missing."""
+"""DocuSign (or compatible e-sign) client. Stubbed when COSIGN_MODE=stub in test."""
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import uuid
 from dataclasses import dataclass
 from typing import Any
 
 from django.conf import settings
+
+from common.runtime import allow_cosign_stub
 
 
 @dataclass
@@ -32,6 +36,14 @@ def _configured() -> bool:
     )
 
 
+def _header(headers: dict[str, str], name: str) -> str:
+    wanted = name.lower()
+    for key, value in headers.items():
+        if key.lower() == wanted and value:
+            return str(value)
+    return ""
+
+
 def create_envelope(
     *,
     template_id: str | None,
@@ -40,11 +52,13 @@ def create_envelope(
     document_name: str,
     return_url: str,
 ) -> EnvelopeResult:
-    if not _configured():
+    # Live JWT envelope creation is not implemented yet. Stub only in test + COSIGN_MODE=stub.
+    if allow_cosign_stub():
         envelope_id = f"stub-env-{uuid.uuid4().hex[:12]}"
+        sep = "&" if "?" in return_url else "?"
         return EnvelopeResult(
             envelope_id=envelope_id,
-            signing_url=f"{return_url}?envelope_id={envelope_id}&stub=1",
+            signing_url=f"{return_url}{sep}envelope_id={envelope_id}&stub=1",
             status="pending",
             raw={
                 "stub": True,
@@ -52,15 +66,16 @@ def create_envelope(
                 "signer_email": signer_email,
                 "signer_name": signer_name,
                 "document_name": document_name,
+                "docusign_configured": _configured(),
             },
         )
-    # Production DocuSign JWT + envelopes API would go here
-    envelope_id = f"env-{uuid.uuid4().hex[:12]}"
-    return EnvelopeResult(
-        envelope_id=envelope_id,
-        signing_url=f"{settings.DOCUSIGN_BASE_URL}/signing/{envelope_id}",
-        status="pending",
-    )
+    if not _configured():
+        raise RuntimeError(
+            "DocuSign is not configured. Set COSIGN_MODE=stub with FORFAITIFY_MODE=test "
+            "for local flows, or provide live DocuSign credentials."
+        )
+    # Placeholder until JWT envelope creation is implemented.
+    raise RuntimeError("Live DocuSign envelope creation is not implemented yet.")
 
 
 def parse_webhook(headers: dict[str, str], body: bytes) -> WebhookEvent:
@@ -83,7 +98,14 @@ def parse_webhook(headers: dict[str, str], body: bytes) -> WebhookEvent:
 
 
 def verify_webhook_signature(headers: dict[str, str], body: bytes) -> bool:
-    secret = settings.DOCUSIGN_WEBHOOK_SECRET
+    secret = getattr(settings, "DOCUSIGN_WEBHOOK_SECRET", "") or ""
     if not secret:
+        return False
+    provided = _header(headers, "x-docusign-signature-1")
+    if not provided:
+        return False
+    if hmac.compare_digest(provided, secret):
         return True
-    return headers.get("x-docusign-signature-1") == secret
+    # Optional HMAC-of-body for proxies that sign the payload.
+    digest = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(digest, provided)

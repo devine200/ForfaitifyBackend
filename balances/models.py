@@ -41,6 +41,7 @@ class BalanceTransaction(UUIDModel):
         FUNDING = "funding", "Funding"
         POOL_ALLOCATE = "pool_allocate", "Pool allocate"
         POOL_WITHDRAW = "pool_withdraw", "Pool withdraw"
+        BUYER_RESIDUAL = "buyer_residual", "Buyer residual"
 
     class Status(models.TextChoices):
         PENDING = "pending", "Pending"

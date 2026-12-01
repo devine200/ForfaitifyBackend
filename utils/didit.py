@@ -31,6 +31,7 @@ class WebhookEvent:
     raw: dict[str, Any]
     liveness_status: str = ""
     liveness_score: float | None = None
+    kind: str = ""  # "kyc" | "kyb" | ""
 
 
 # Didit status strings are case-sensitive.
@@ -42,10 +43,17 @@ _STATUS = {
     "Awaiting User": "processing",
     "Resubmitted": "processing",
     "Not Started": "pending",
+    # Cancelled / abandoned sessions should unlock retry (not stay "processing").
     "Abandoned": "pending",
+    "Cancelled": "pending",
+    "Canceled": "pending",
+    "Pending": "pending",
     "Expired": "rejected",
     "Kyc Expired": "rejected",
 }
+
+# Local statuses that are still waiting on Didit (eligible for live sync).
+OPEN_PROVIDER_STATUSES = frozenset({"pending", "processing"})
 
 
 def map_status(raw: str | None) -> str:
@@ -57,9 +65,42 @@ def map_status(raw: str | None) -> str:
         return "approved"
     if value in {"DECLINED", "REJECTED", "EXPIRED", "KYC_EXPIRED"}:
         return "rejected"
-    if value in {"NOT_STARTED", "ABANDONED", ""}:
+    if value in {"NOT_STARTED", "ABANDONED", "CANCELLED", "CANCELED", "PENDING", ""}:
         return "pending"
     return "processing"
+
+
+def retrieve_session(session_id: str) -> dict[str, Any] | None:
+    """Fetch the current Didit session decision. Returns None when unavailable."""
+    sid = (session_id or "").strip()
+    if not sid or sid.startswith("stub-") or not _configured():
+        return None
+    url = f"{SESSION_URL.rstrip('/')}/{sid}/decision/"
+    with httpx.Client(timeout=20) as client:
+        resp = client.get(
+            url,
+            headers={
+                "x-api-key": settings.DIDIT_API_KEY,
+                "Content-Type": "application/json",
+            },
+        )
+    if resp.status_code >= 400:
+        return None
+    data = resp.json() if resp.content else {}
+    return data if isinstance(data, dict) else None
+
+
+def sync_provider_fields(session_id: str) -> tuple[str, str, float | None] | None:
+    """
+    Return (provider_status, liveness_status, liveness_score) from Didit.
+    None when the session cannot be retrieved.
+    """
+    data = retrieve_session(session_id)
+    if not data:
+        return None
+    status = map_status(data.get("status"))
+    liveness_status, liveness_score = extract_liveness({"decision": data, "data": data})
+    return status, liveness_status, liveness_score
 
 
 def _configured() -> bool:
@@ -100,7 +141,14 @@ def create_session(*, user_id: str, workflow_id: str, callback_url: str) -> Didi
     data = resp.json() if resp.content else {}
     if resp.status_code >= 400:
         detail = data.get("detail") or data.get("message") or resp.text or "Didit session failed."
-        raise RuntimeError(str(detail))
+        detail_text = str(detail).strip() or "Didit session failed."
+        # Didit uses similar wording to DRF auth errors — keep the source obvious.
+        if "credential" in detail_text.lower() or resp.status_code in {401, 403}:
+            raise RuntimeError(
+                f"Didit rejected the API key ({detail_text}). "
+                "Check DIDIT_TEST_API_KEY / DIDIT_API_KEY for the current DIDIT_MODE."
+            )
+        raise RuntimeError(detail_text)
     session_id = str(data.get("session_id") or "")
     url = str(data.get("url") or "")
     if not session_id or not url:
@@ -151,6 +199,17 @@ def slim_webhook(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _session_kind(payload: dict[str, Any]) -> str:
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    raw = str(payload.get("session_kind") or data.get("session_kind") or "").strip().lower()
+    if raw in ("kyc", "kyb"):
+        return raw
+    # Didit sometimes nests kind under workflow metadata.
+    workflow = payload.get("workflow") if isinstance(payload.get("workflow"), dict) else {}
+    alt = str(workflow.get("session_kind") or workflow.get("kind") or "").strip().lower()
+    return alt if alt in ("kyc", "kyb") else ""
+
+
 def parse_webhook(body: bytes) -> WebhookEvent:
     payload = json.loads(body.decode() or "{}")
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
@@ -165,6 +224,7 @@ def parse_webhook(body: bytes) -> WebhookEvent:
         raw=slim_webhook(payload),
         liveness_status=liveness_status,
         liveness_score=liveness_score,
+        kind=_session_kind(payload),
     )
 
 

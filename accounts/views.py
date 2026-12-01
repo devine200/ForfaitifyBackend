@@ -3,9 +3,14 @@ from django.utils import timezone
 from rest_framework import generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.serializers import TokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
-from rest_framework_simplejwt.views import TokenRefreshView
 
+from accounts.auth_cookies import (
+    clear_refresh_cookie,
+    read_refresh_token,
+    set_refresh_cookie,
+)
 from accounts.models import EmailOtp, NotificationPreference, UserSession
 from accounts.otp import OtpError, issue_otp, verify_otp
 from accounts.serializers import (
@@ -29,6 +34,29 @@ INVALID_LOGIN = "Invalid email or password."
 
 def _otp_error(exc: OtpError, status_code=400):
     return Response({"detail": str(exc), "code": exc.code}, status=status_code)
+
+
+def _auth_token_response(user, *, status_code=200):
+    """Issue tokens, set HttpOnly refresh cookie; access (+ user) only in JSON (AUDIT-017)."""
+    payload = issue_tokens_for(user)
+    body = {
+        "access": payload["access"],
+        "user": payload["user"],
+    }
+    response = Response(body, status=status_code)
+    set_refresh_cookie(response, payload["refresh"])
+    return response
+
+
+def _attach_cosign_invite(user, invite_token: str | None = None) -> None:
+    """Best-effort: link invite-link signups to the pending invoice cosigner row."""
+    try:
+        from cosign.services import attach_user_to_pending_cosigners
+
+        attach_user_to_pending_cosigners(user=user, invite_token=invite_token)
+    except Exception:
+        # Registration must not fail if cosign attachment has an issue.
+        pass
 
 
 class RegisterView(APIView):
@@ -97,6 +125,7 @@ class RegisterView(APIView):
                         status=status.HTTP_201_CREATED,
                     )
                 ensure_profile(user, role, business_name=data.get("business_name"))
+                _attach_cosign_invite(user, data.get("cosign_invite_token"))
                 return Response(
                     {
                         "detail": "Merchant access was added to your account. Sign in to continue.",
@@ -114,6 +143,7 @@ class RegisterView(APIView):
         ensure_profile(user, role, business_name=data.get("business_name"))
         user.set_password(data["password"])
         user.save(update_fields=["password"])
+        _attach_cosign_invite(user, data.get("cosign_invite_token"))
 
         try:
             issue_otp(email, EmailOtp.Purpose.SIGNUP)
@@ -146,7 +176,8 @@ class VerifyEmailView(APIView):
             user.is_active = True
             user.email_verified = True
             user.save(update_fields=["is_active", "email_verified", "updated_at"])
-        return Response(issue_tokens_for(user))
+        _attach_cosign_invite(user, ser.validated_data.get("cosign_invite_token"))
+        return _auth_token_response(user)
 
 
 class ResendOtpView(APIView):
@@ -223,19 +254,23 @@ class LoginView(APIView):
             device_label=request.META.get("HTTP_USER_AGENT", "")[:255],
             ip=request.META.get("REMOTE_ADDR"),
         )
-        return Response(issue_tokens_for(user))
+        return _auth_token_response(user)
 
 
 class LogoutView(APIView):
+    permission_classes = [permissions.AllowAny]
+
     def post(self, request):
-        refresh = request.data.get("refresh")
+        refresh = read_refresh_token(request)
         if refresh:
             try:
                 token = RefreshToken(refresh)
                 token.blacklist()
             except Exception:
                 pass
-        return Response({"detail": "Logged out."})
+        response = Response({"detail": "Logged out."})
+        clear_refresh_cookie(response)
+        return response
 
 
 class InvestorAgreementView(APIView):
@@ -427,5 +462,29 @@ class NotificationPreferenceView(APIView):
         return Response(NotificationPreferenceSerializer(out, many=True).data)
 
 
-class RefreshView(TokenRefreshView):
+class RefreshView(APIView):
+    """Rotate refresh from HttpOnly cookie (preferred) or request body."""
+
     permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        refresh = read_refresh_token(request)
+        if not refresh:
+            return Response(
+                {"detail": "Refresh token required.", "code": "refresh_required"},
+                status=400,
+            )
+        serializer = TokenRefreshSerializer(data={"refresh": refresh})
+        if not serializer.is_valid():
+            response = Response(
+                {"detail": "Token is invalid or expired.", "code": "token_not_valid"},
+                status=401,
+            )
+            clear_refresh_cookie(response)
+            return response
+
+        access = serializer.validated_data["access"]
+        new_refresh = serializer.validated_data.get("refresh") or refresh
+        response = Response({"access": str(access)})
+        set_refresh_cookie(response, str(new_refresh))
+        return response

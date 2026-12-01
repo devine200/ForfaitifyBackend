@@ -5,6 +5,7 @@ from common.models import UUIDModel
 
 class Invoice(UUIDModel):
     class ReviewStatus(models.TextChoices):
+        DRAFT = "draft", "Draft"
         PENDING_REVIEW = "pending_review", "Pending review"
         APPROVED = "approved", "Approved"
         REJECTED = "rejected", "Rejected"
@@ -71,11 +72,19 @@ class Invoice(UUIDModel):
         blank=True,
         related_name="invoices",
     )
+    funded_by_investor = models.ForeignKey(
+        "accounts.InvestorProfile",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="funded_invoices",
+    )
     review_status = models.CharField(
         max_length=32,
         choices=ReviewStatus.choices,
-        default=ReviewStatus.PENDING_REVIEW,
+        default=ReviewStatus.DRAFT,
     )
+    rejection_reason = models.TextField(blank=True, default="")
     insurance_status = models.CharField(
         max_length=16,
         choices=InsuranceStatus.choices,
@@ -104,10 +113,19 @@ class Invoice(UUIDModel):
     repayment_amount_cents = models.BigIntegerField(default=0)
     outstanding_cents = models.BigIntegerField(default=0)
     funded_amount_cents = models.BigIntegerField(default=0)
+    # Principal portion of repayments applied (not gross repayment incl. interest/fees).
+    principal_repaid_cents = models.BigIntegerField(default=0)
     amount_left_cents = models.BigIntegerField(default=0)
     funding_closes_at = models.DateTimeField(null=True, blank=True)
     funded_at = models.DateTimeField(null=True, blank=True)
     inactive = models.BooleanField(default=False)
+    # Accrued monthly lateness (added into outstanding_cents).
+    accrued_lateness_cents = models.BigIntegerField(default=0)
+    lateness_months_accrued = models.PositiveIntegerField(default=0)
+    # Buyer face settlement (pays total_amount; residual to merchant).
+    buyer_settlement_token = models.CharField(max_length=64, unique=True, null=True, blank=True)
+    buyer_settled_cents = models.BigIntegerField(default=0)
+    merchant_residual_cents = models.BigIntegerField(default=0)
 
     class Meta:
         ordering = ["-created_at"]

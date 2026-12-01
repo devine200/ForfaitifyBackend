@@ -5,6 +5,7 @@ from pathlib import Path
 import os
 
 from corsheaders.defaults import default_headers
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -162,6 +163,19 @@ SIMPLE_JWT = {
     "UPDATE_LAST_LOGIN": True,
 }
 
+# AUDIT-017: HttpOnly refresh cookie. Strict by default; set None for cross-site SPA + HTTPS.
+_refresh_samesite = os.getenv("REFRESH_COOKIE_SAMESITE", "").strip()
+if _refresh_samesite:
+    REFRESH_COOKIE_SAMESITE = _refresh_samesite
+else:
+    REFRESH_COOKIE_SAMESITE = "Lax" if DEBUG else "Strict"
+
+# Runtime mode (independent of DJANGO_DEBUG). test = stubs/dummy allowed; prod = live rails only.
+_forfaitify_mode = os.getenv("FORFAITIFY_MODE", "test").strip().lower()
+if _forfaitify_mode not in ("test", "prod"):
+    raise ImproperlyConfigured("FORFAITIFY_MODE must be 'test' or 'prod'.")
+FORFAITIFY_MODE = _forfaitify_mode
+
 # External integrations
 SUPABASE_URL = os.getenv("SUPABASE_URL", "")
 SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "")
@@ -172,6 +186,12 @@ AUTH_STUB_MODE = os.getenv("AUTH_STUB_MODE", "True").lower() in ("1", "true", "y
 # live uses the live Didit application. test uses the sandbox application.
 _didit_mode = os.getenv("DIDIT_MODE", "test").strip().lower()
 DIDIT_MODE = "live" if _didit_mode == "live" else "test"
+# When Didit is approved and admin review is pending: in-app always; email only if True.
+KYC_ADMIN_REVIEW_EMAIL = os.getenv("KYC_ADMIN_REVIEW_EMAIL", "False").lower() in (
+    "1",
+    "true",
+    "yes",
+)
 if DIDIT_MODE == "live":
     DIDIT_API_KEY = os.getenv("DIDIT_API_KEY", "")
     DIDIT_KYB_WORKFLOW_ID = os.getenv("DIDIT_KYB_WORKFLOW_ID", "")
@@ -185,8 +205,16 @@ else:
     DIDIT_WEBHOOK_SECRET = os.getenv("DIDIT_TEST_WEBHOOK_SECRET", "")
     DIDIT_SANDBOX_SCENARIO = os.getenv("DIDIT_SANDBOX_SCENARIO", "").strip()
 
-PAYMENT_PROCESSOR = os.getenv("PAYMENT_PROCESSOR", "dummy")
-PAYMENT_WEBHOOK_SECRET = os.getenv("PAYMENT_WEBHOOK_SECRET", "")
+PAYMENT_PROCESSOR = os.getenv("PAYMENT_PROCESSOR", "dummy").strip().lower() or "dummy"
+# Webhook secret is required in both modes. Test gets a documented local default when unset.
+_payment_webhook_secret = os.getenv("PAYMENT_WEBHOOK_SECRET", "").strip()
+if not _payment_webhook_secret and FORFAITIFY_MODE == "test":
+    _payment_webhook_secret = "local-dev-webhook-secret"
+PAYMENT_WEBHOOK_SECRET = _payment_webhook_secret
+# When True (test + dummy only): credit on create. Default False → pending + visible webhook settle.
+PAYMENT_DUMMY_INSTANT_SETTLE = os.getenv(
+    "PAYMENT_DUMMY_INSTANT_SETTLE", "False"
+).lower() in ("1", "true", "yes")
 FLUTTERWAVE_SECRET_KEY = os.getenv("FLUTTERWAVE_SECRET_KEY", "")
 FLUTTERWAVE_PUBLIC_KEY = os.getenv("FLUTTERWAVE_PUBLIC_KEY", "")
 FLUTTERWAVE_WEBHOOK_HASH = os.getenv("FLUTTERWAVE_WEBHOOK_HASH", "")
@@ -194,11 +222,42 @@ FLUTTERWAVE_BASE_URL = os.getenv(
     "FLUTTERWAVE_BASE_URL", "https://api.flutterwave.com/v3"
 ).rstrip("/")
 
+_cosign_mode = os.getenv("COSIGN_MODE", "stub").strip().lower()
+COSIGN_MODE = "live" if _cosign_mode == "live" else "stub"
 DOCUSIGN_INTEGRATION_KEY = os.getenv("DOCUSIGN_INTEGRATION_KEY", "")
 DOCUSIGN_USER_ID = os.getenv("DOCUSIGN_USER_ID", "")
 DOCUSIGN_ACCOUNT_ID = os.getenv("DOCUSIGN_ACCOUNT_ID", "")
 DOCUSIGN_BASE_URL = os.getenv("DOCUSIGN_BASE_URL", "")
-DOCUSIGN_WEBHOOK_SECRET = os.getenv("DOCUSIGN_WEBHOOK_SECRET", "")
+_docusign_webhook_secret = os.getenv("DOCUSIGN_WEBHOOK_SECRET", "").strip()
+if not _docusign_webhook_secret and FORFAITIFY_MODE == "test" and COSIGN_MODE == "stub":
+    _docusign_webhook_secret = "local-dev-docusign-secret"
+DOCUSIGN_WEBHOOK_SECRET = _docusign_webhook_secret
+
+# Fail closed for customer-facing deployments (independent of DJANGO_DEBUG).
+if FORFAITIFY_MODE == "prod":
+    if PAYMENT_PROCESSOR == "dummy":
+        raise ImproperlyConfigured(
+            "PAYMENT_PROCESSOR=dummy is refused when FORFAITIFY_MODE=prod."
+        )
+    if not (PAYMENT_WEBHOOK_SECRET or FLUTTERWAVE_WEBHOOK_HASH):
+        raise ImproperlyConfigured(
+            "A payment webhook secret (PAYMENT_WEBHOOK_SECRET or FLUTTERWAVE_WEBHOOK_HASH) "
+            "is required when FORFAITIFY_MODE=prod."
+        )
+    if AUTH_STUB_MODE:
+        raise ImproperlyConfigured("AUTH_STUB_MODE must be False when FORFAITIFY_MODE=prod.")
+    if DIDIT_MODE != "live":
+        raise ImproperlyConfigured("DIDIT_MODE must be 'live' when FORFAITIFY_MODE=prod.")
+    if COSIGN_MODE == "stub":
+        raise ImproperlyConfigured("COSIGN_MODE=stub is refused when FORFAITIFY_MODE=prod.")
+    if not DOCUSIGN_WEBHOOK_SECRET:
+        raise ImproperlyConfigured(
+            "DOCUSIGN_WEBHOOK_SECRET is required when FORFAITIFY_MODE=prod."
+        )
+elif not PAYMENT_WEBHOOK_SECRET:
+    raise ImproperlyConfigured(
+        "PAYMENT_WEBHOOK_SECRET is required (set it, or use FORFAITIFY_MODE=test for the local default)."
+    )
 
 DEFAULT_CURRENCY = os.getenv("DEFAULT_CURRENCY", "NGN").upper()
 
@@ -270,6 +329,9 @@ CELERY_TASK_ALWAYS_EAGER = os.getenv("CELERY_TASK_ALWAYS_EAGER", "False").lower(
     "true",
     "yes",
 )
+# AUDIT-027: eager Celery is local-only; refuse it when DEBUG is off.
+if CELERY_TASK_ALWAYS_EAGER and not DEBUG:
+    raise ImproperlyConfigured("CELERY_TASK_ALWAYS_EAGER must be false when DEBUG is off.")
 CELERY_TASK_EAGER_PROPAGATES = True
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
@@ -279,6 +341,23 @@ CELERY_BEAT_SCHEDULE = {
     "auto-repay-due-invoices": {
         "task": "invoices.tasks.sweep_auto_repayments",
         "schedule": 3600.0,  # hourly
+    },
+    "accrue-lateness-fees": {
+        "task": "invoices.tasks.accrue_lateness_fees_task",
+        "schedule": 86400.0,  # daily
+    },
+    "send-repayment-reminders": {
+        "task": "invoices.tasks.send_repayment_reminders_task",
+        "schedule": 86400.0,  # daily
+    },
+    # AUDIT-015 / 016
+    "roll-epochs": {
+        "task": "epochs.tasks.roll_epochs_task",
+        "schedule": 3600.0,  # hourly
+    },
+    "expire-payment-intents": {
+        "task": "payments.tasks.expire_payment_intents",
+        "schedule": 300.0,  # every 5 minutes (warn + expire)
     },
 }
 

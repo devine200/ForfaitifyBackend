@@ -20,6 +20,9 @@ from notifications.models import EmailDelivery, Notification
 logger = logging.getLogger(__name__)
 User = get_user_model()
 
+# AUDIT-026: retry transport failures only (not template/programming errors).
+_RETRYABLE = (ConnectionError, TimeoutError, OSError)
+
 
 @shared_task(ignore_result=True)
 def enqueue_email(
@@ -146,7 +149,7 @@ def enqueue_email(
 @shared_task(
     bind=True,
     ignore_result=True,
-    autoretry_for=(Exception,),
+    autoretry_for=_RETRYABLE,
     retry_backoff=True,
     retry_backoff_max=600,
     retry_jitter=True,
@@ -190,6 +193,15 @@ def send_email(
             recipient_name=recipient_name,
             role_scope=role_scope,
         )
+    except Exception as exc:
+        # Template / programming errors are not retryable and must not trip the provider circuit.
+        EmailDelivery.objects.filter(pk=delivery_id).update(
+            status=EmailDelivery.Status.FAILED,
+            error=str(exc)[:2000],
+        )
+        return {"status": "failed"}
+
+    try:
         prefs_path, _support_path = links_for_role(role_scope or "merchant")
         provider_id = send_multipart_email(
             to_email=to_email,
@@ -199,21 +211,23 @@ def send_email(
             client_reference=str(delivery_id),
             unsubscribe_url=absolute_href(prefs_path) if role_scope else "",
         )
-        EmailDelivery.objects.filter(pk=delivery_id).update(
-            status=EmailDelivery.Status.SENT,
-            sent_at=timezone.now(),
-            provider_message_id=provider_id or "",
-            error="",
-            template_name=f"email/{email_bucket}/generic.html",
-        )
-        if user_key:
-            bump_user_rate_limit(user_key)
-        record_provider_success()
-        return {"status": "sent"}
-    except Exception as exc:
-        record_provider_failure()
-        EmailDelivery.objects.filter(pk=delivery_id).update(
-            status=EmailDelivery.Status.FAILED,
-            error=str(exc)[:2000],
-        )
+    except _RETRYABLE as exc:
+        if self.request.retries >= self.max_retries:
+            record_provider_failure()
+            EmailDelivery.objects.filter(pk=delivery_id).update(
+                status=EmailDelivery.Status.FAILED,
+                error=str(exc)[:2000],
+            )
         raise
+
+    EmailDelivery.objects.filter(pk=delivery_id).update(
+        status=EmailDelivery.Status.SENT,
+        sent_at=timezone.now(),
+        provider_message_id=provider_id or "",
+        error="",
+        template_name=f"email/{email_bucket}/generic.html",
+    )
+    if user_key:
+        bump_user_rate_limit(user_key)
+    record_provider_success()
+    return {"status": "sent"}

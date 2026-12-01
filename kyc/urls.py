@@ -4,6 +4,7 @@ from kyc import views
 
 urlpatterns = [
     path("kyc/session", views.KycSessionView.as_view()),
+    path("kyc/session/cancel", views.KycCancelView.as_view()),
     path("kyc/status", views.KycStatusView.as_view()),
     path("webhooks/didit", views.DiditWebhookView.as_view()),
     path("admin/merchants", views.AdminMerchantListView.as_view()),

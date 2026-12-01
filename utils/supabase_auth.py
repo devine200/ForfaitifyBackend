@@ -1,4 +1,4 @@
-"""Supabase Auth client. Falls back to local stub when AUTH_STUB_MODE is True."""
+"""Supabase Auth client. Falls back to local stub when AUTH_STUB_MODE is allowed."""
 
 from __future__ import annotations
 
@@ -10,6 +10,13 @@ from typing import Any
 import httpx
 from django.conf import settings
 from django.core.cache import cache
+
+from common.runtime import allow_auth_stub
+
+
+def _use_stub() -> bool:
+    """Stub OTP/password only when FORFAITIFY_MODE=test and AUTH_STUB_MODE."""
+    return allow_auth_stub()
 
 
 @dataclass
@@ -52,7 +59,7 @@ def _headers(service: bool = False) -> dict[str, str]:
 
 def sign_up(email: str, password: str) -> AuthResult:
     email = email.strip().lower()
-    if settings.AUTH_STUB_MODE or not _configured():
+    if _use_stub():
         otp = "123456"
         cache.set(_stub_otp_key(email), otp, timeout=600)
         cache.set(_stub_password_key(email), _hash_password(password), timeout=None)
@@ -63,6 +70,11 @@ def sign_up(email: str, password: str) -> AuthResult:
             email=email,
             message="Stub OTP sent (use 123456).",
             raw={"stub": True, "otp": otp},
+        )
+    if not _configured():
+        return AuthResult(
+            success=False,
+            message="Auth stub is disabled and Supabase is not configured.",
         )
 
     url = f"{settings.SUPABASE_URL.rstrip('/')}/auth/v1/signup"
@@ -87,13 +99,18 @@ def sign_up(email: str, password: str) -> AuthResult:
 
 def verify_email_otp(email: str, otp: str) -> AuthResult:
     email = email.strip().lower()
-    if settings.AUTH_STUB_MODE or not _configured():
+    if _use_stub():
         expected = cache.get(_stub_otp_key(email))
         if expected and secrets.compare_digest(str(expected), str(otp)):
             cache.delete(_stub_otp_key(email))
             uid = f"stub-{hashlib.md5(email.encode()).hexdigest()[:16]}"
             return AuthResult(success=True, supabase_uid=uid, email=email, message="Verified.")
         return AuthResult(success=False, message="Invalid or expired OTP.")
+    if not _configured():
+        return AuthResult(
+            success=False,
+            message="Auth stub is disabled and Supabase is not configured.",
+        )
 
     url = f"{settings.SUPABASE_URL.rstrip('/')}/auth/v1/verify"
     with httpx.Client(timeout=20) as client:
@@ -117,10 +134,15 @@ def verify_email_otp(email: str, otp: str) -> AuthResult:
 
 def resend_otp(email: str) -> AuthResult:
     email = email.strip().lower()
-    if settings.AUTH_STUB_MODE or not _configured():
+    if _use_stub():
         otp = "123456"
         cache.set(_stub_otp_key(email), otp, timeout=600)
         return AuthResult(success=True, email=email, message="Stub OTP resent (use 123456).", raw={"otp": otp})
+    if not _configured():
+        return AuthResult(
+            success=False,
+            message="Auth stub is disabled and Supabase is not configured.",
+        )
 
     url = f"{settings.SUPABASE_URL.rstrip('/')}/auth/v1/resend"
     with httpx.Client(timeout=20) as client:
@@ -137,7 +159,7 @@ def resend_otp(email: str) -> AuthResult:
 
 def sign_in(email: str, password: str) -> AuthResult:
     email = email.strip().lower()
-    if settings.AUTH_STUB_MODE or not _configured():
+    if _use_stub():
         stored = cache.get(_stub_password_key(email))
         # Allow login for users created outside stub cache (e.g. admin command)
         if stored is None or secrets.compare_digest(stored, _hash_password(password)):
@@ -146,6 +168,11 @@ def sign_in(email: str, password: str) -> AuthResult:
             uid = f"stub-{hashlib.md5(email.encode()).hexdigest()[:16]}"
             return AuthResult(success=True, supabase_uid=uid, email=email, message="Signed in.")
         return AuthResult(success=False, message="Invalid email or password.")
+    if not _configured():
+        return AuthResult(
+            success=False,
+            message="Auth stub is disabled and Supabase is not configured.",
+        )
 
     url = f"{settings.SUPABASE_URL.rstrip('/')}/auth/v1/token?grant_type=password"
     with httpx.Client(timeout=20) as client:
@@ -169,10 +196,15 @@ def sign_in(email: str, password: str) -> AuthResult:
 
 def request_password_reset(email: str) -> AuthResult:
     email = email.strip().lower()
-    if settings.AUTH_STUB_MODE or not _configured():
+    if _use_stub():
         otp = "123456"
         cache.set(_stub_otp_key(email), otp, timeout=600)
         return AuthResult(success=True, email=email, message="Stub reset OTP sent (use 123456).", raw={"otp": otp})
+    if not _configured():
+        return AuthResult(
+            success=False,
+            message="Auth stub is disabled and Supabase is not configured.",
+        )
 
     url = f"{settings.SUPABASE_URL.rstrip('/')}/auth/v1/recover"
     with httpx.Client(timeout=20) as client:
@@ -189,13 +221,18 @@ def verify_reset_otp(email: str, otp: str) -> AuthResult:
 
 def reset_password(email: str, otp: str, new_password: str) -> AuthResult:
     email = email.strip().lower()
-    if settings.AUTH_STUB_MODE or not _configured():
+    if _use_stub():
         expected = cache.get(_stub_otp_key(email))
         if not expected or not secrets.compare_digest(str(expected), str(otp)):
             return AuthResult(success=False, message="Invalid or expired OTP.")
         cache.delete(_stub_otp_key(email))
         cache.set(_stub_password_key(email), _hash_password(new_password), timeout=None)
         return AuthResult(success=True, email=email, message="Password updated.")
+    if not _configured():
+        return AuthResult(
+            success=False,
+            message="Auth stub is disabled and Supabase is not configured.",
+        )
 
     verified = verify_email_otp(email, otp)
     if not verified.success:

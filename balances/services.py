@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
@@ -36,22 +36,31 @@ def credit_available(
         if existing:
             return existing
 
-    balance = Balance.objects.select_for_update().get(pk=get_or_create_balance(user).pk)
-    if status == BalanceTransaction.Status.SUCCESSFUL:
-        balance.available_cents += amount_cents
-        balance.save(update_fields=["available_cents", "updated_at"])
-
-    return BalanceTransaction.objects.create(
-        balance=balance,
-        type=tx_type,
-        status=status,
-        amount_cents=amount_cents,
-        destination_label=destination_label,
-        invoice=invoice,
-        pool=pool,
-        payment_intent=payment_intent,
-        idempotency_key=idempotency_key,
-    )
+    # Nested atomic so IntegrityError rolls back the credit without poisoning the outer txn.
+    try:
+        with transaction.atomic():
+            balance = Balance.objects.select_for_update().get(pk=get_or_create_balance(user).pk)
+            if status == BalanceTransaction.Status.SUCCESSFUL:
+                balance.available_cents += amount_cents
+                balance.save(update_fields=["available_cents", "updated_at"])
+            return BalanceTransaction.objects.create(
+                balance=balance,
+                type=tx_type,
+                status=status,
+                amount_cents=amount_cents,
+                destination_label=destination_label,
+                invoice=invoice,
+                pool=pool,
+                payment_intent=payment_intent,
+                idempotency_key=idempotency_key,
+            )
+    except IntegrityError:
+        # AUDIT-025: concurrent loser — savepoint rolled back; return the winner's row.
+        if idempotency_key:
+            existing = BalanceTransaction.objects.filter(idempotency_key=idempotency_key).first()
+            if existing:
+                return existing
+        raise
 
 
 @transaction.atomic
@@ -66,6 +75,7 @@ def debit_available(
     payment_intent=None,
     idempotency_key: str | None = None,
     hold: bool = False,
+    ceiling_cents: int | None = None,
 ) -> BalanceTransaction:
     if amount_cents <= 0:
         raise ValidationError("amount_cents must be positive.")
@@ -77,25 +87,40 @@ def debit_available(
     balance = Balance.objects.select_for_update().get(pk=get_or_create_balance(user).pk)
     if balance.available_cents < amount_cents:
         raise ValidationError("Insufficient available balance.")
+    # AUDIT-029: optional ceiling from the same locked unrestricted computation.
+    if ceiling_cents is not None and amount_cents > ceiling_cents:
+        raise ValidationError("Insufficient withdrawable balance.")
 
     balance.available_cents -= amount_cents
     if hold:
         balance.held_cents += amount_cents
     balance.save(update_fields=["available_cents", "held_cents", "updated_at"])
 
-    return BalanceTransaction.objects.create(
-        balance=balance,
-        type=tx_type,
-        status=BalanceTransaction.Status.SUCCESSFUL
-        if not hold
-        else BalanceTransaction.Status.PENDING,
-        amount_cents=amount_cents,
-        destination_label=destination_label,
-        invoice=invoice,
-        pool=pool,
-        payment_intent=payment_intent,
-        idempotency_key=idempotency_key,
-    )
+    try:
+        return BalanceTransaction.objects.create(
+            balance=balance,
+            type=tx_type,
+            status=BalanceTransaction.Status.SUCCESSFUL
+            if not hold
+            else BalanceTransaction.Status.PENDING,
+            amount_cents=amount_cents,
+            destination_label=destination_label,
+            invoice=invoice,
+            pool=pool,
+            payment_intent=payment_intent,
+            idempotency_key=idempotency_key,
+        )
+    except IntegrityError:
+        if idempotency_key:
+            existing = BalanceTransaction.objects.filter(idempotency_key=idempotency_key).first()
+            if existing:
+                # Concurrent loser: reverse the debit we just applied (winner already debited).
+                balance.available_cents += amount_cents
+                if hold:
+                    balance.held_cents = max(0, balance.held_cents - amount_cents)
+                balance.save(update_fields=["available_cents", "held_cents", "updated_at"])
+                return existing
+        raise
 
 
 def _pending_hold_tx(*, payment_intent, amount_cents: int) -> BalanceTransaction:
@@ -176,6 +201,7 @@ def try_auto_repay_after_credit(user) -> list:
     return auto_repay_user_invoices(user)
 
 
+@transaction.atomic
 def record_fee(
     user,
     amount_cents: int,
@@ -186,6 +212,7 @@ def record_fee(
     payment_intent=None,
     idempotency_key: str | None = None,
     debit: bool = False,
+    ceiling_cents: int | None = None,
 ) -> BalanceTransaction | None:
     """
     Record a successful FEE ledger entry.
@@ -195,26 +222,37 @@ def record_fee(
     if amount_cents <= 0:
         return None
     if idempotency_key:
-        existing = BalanceTransaction.objects.filter(idempotency_key=idempotency_key).first()
+        existing = (
+            BalanceTransaction.objects.select_for_update()
+            .filter(idempotency_key=idempotency_key)
+            .first()
+        )
         if existing:
             return existing
     balance = Balance.objects.select_for_update().get(pk=get_or_create_balance(user).pk)
     if debit:
         if balance.available_cents < amount_cents:
             raise ValidationError("Insufficient available balance for fee.")
+        if ceiling_cents is not None and amount_cents > ceiling_cents:
+            raise ValidationError("Insufficient withdrawable balance for fee.")
         balance.available_cents -= amount_cents
         balance.save(update_fields=["available_cents", "updated_at"])
-    return BalanceTransaction.objects.create(
-        balance=balance,
-        type=BalanceTransaction.Type.FEE,
-        status=BalanceTransaction.Status.SUCCESSFUL,
-        amount_cents=amount_cents,
-        destination_label=destination_label,
-        invoice=invoice,
-        pool=pool,
-        payment_intent=payment_intent,
-        idempotency_key=idempotency_key,
-    )
+    try:
+        return BalanceTransaction.objects.create(
+            balance=balance,
+            type=BalanceTransaction.Type.FEE,
+            status=BalanceTransaction.Status.SUCCESSFUL,
+            amount_cents=amount_cents,
+            destination_label=destination_label,
+            invoice=invoice,
+            pool=pool,
+            payment_intent=payment_intent,
+            idempotency_key=idempotency_key,
+        )
+    except IntegrityError:
+        if not idempotency_key:
+            raise
+        return BalanceTransaction.objects.filter(idempotency_key=idempotency_key).first()
 
 
 def invoice_funding_remaining_cents(invoice) -> int:
@@ -244,15 +282,26 @@ def invoice_funding_remaining_cents(invoice) -> int:
     return max(0, funded - withdrawn)
 
 
+@transaction.atomic
 def merchant_unrestricted_available_cents(user) -> int:
-    """Available balance excluding unretracted invoice funding credits."""
+    """Available balance excluding unretracted invoice funding credits.
+
+    AUDIT-029: lock the balance row so this figure can be paired with debit_available
+    in the same transaction. Only invoices still awaiting bank payout lock funding.
+    """
     from django.db.models import Sum
 
     from invoices.models import Invoice
 
-    balance = get_or_create_balance(user)
+    balance = Balance.objects.select_for_update().get(pk=get_or_create_balance(user).pk)
     locked = 0
-    invoice_ids = Invoice.objects.filter(merchant__user=user).values_list("id", flat=True)
+    invoice_ids = Invoice.objects.filter(
+        merchant__user=user,
+        payout_status__in=[
+            Invoice.PayoutStatus.READY,
+            Invoice.PayoutStatus.PENDING,
+        ],
+    ).values_list("id", flat=True)
     for inv_id in invoice_ids:
         funded = (
             BalanceTransaction.objects.filter(
