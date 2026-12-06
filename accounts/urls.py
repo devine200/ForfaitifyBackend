@@ -10,6 +10,7 @@ urlpatterns = [
     path("auth/continue-verification", views.ContinueVerificationView.as_view()),
     path("auth/logout", views.LogoutView.as_view()),
     path("auth/refresh", views.RefreshView.as_view()),
+    path("auth/ws-ticket", views.WsTicketView.as_view()),
     path("auth/forgot-password", views.ForgotPasswordView.as_view()),
     path("auth/verify-reset-otp", views.VerifyResetOtpView.as_view()),
     path("auth/reset-password", views.ResetPasswordView.as_view()),

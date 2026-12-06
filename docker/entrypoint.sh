@@ -48,11 +48,11 @@ if [ "${RUN_MIGRATIONS:-true}" = "true" ]; then
 fi
 
 if [ -n "${DJANGO_SUPERUSER_EMAIL:-}" ] && [ -n "${DJANGO_SUPERUSER_PASSWORD:-}" ]; then
+  # AUDIT-045: create_admin is idempotent; never swallow real failures.
   python manage.py create_admin \
     --email "$DJANGO_SUPERUSER_EMAIL" \
     --password "$DJANGO_SUPERUSER_PASSWORD" \
-    --name "${DJANGO_SUPERUSER_NAME:-Admin}" \
-    2>/dev/null || true
+    --name "${DJANGO_SUPERUSER_NAME:-Admin}"
 fi
 
 exec "$@"

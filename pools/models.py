@@ -70,6 +70,12 @@ class PoolPosition(UUIDModel):
 
     class Meta:
         unique_together = ("pool", "investor")
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(principal_cents__gte=0),
+                name="poolposition_principal_nonneg",
+            ),
+        ]
 
 
 class PoolWithdrawalRequest(UUIDModel):
@@ -88,6 +94,7 @@ class PoolWithdrawalRequest(UUIDModel):
     amount_cents = models.BigIntegerField()
     pool_share_bps_snapshot = models.PositiveIntegerField(null=True, blank=True)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    idempotency_key = models.CharField(max_length=128, unique=True, null=True, blank=True)
     requested_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

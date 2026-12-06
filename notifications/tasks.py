@@ -7,7 +7,16 @@ from django.contrib.auth import get_user_model
 from django.db import IntegrityError
 from django.utils import timezone
 
-from notifications.email_service import absolute_href, first_name, links_for_role, render_email, send_multipart_email
+import httpx
+
+from notifications.email_service import (
+    RetryableEmailError,
+    absolute_href,
+    first_name,
+    links_for_role,
+    render_email,
+    send_multipart_email,
+)
 from notifications.guardrails import (
     bump_user_rate_limit,
     check_user_rate_limit,
@@ -20,11 +29,18 @@ from notifications.models import EmailDelivery, Notification
 logger = logging.getLogger(__name__)
 User = get_user_model()
 
-# AUDIT-026: retry transport failures only (not template/programming errors).
-_RETRYABLE = (ConnectionError, TimeoutError, OSError)
+# AUDIT-020/026: retry transport + Zoho/httpx failures (not template/programming errors).
+_RETRYABLE = (
+    ConnectionError,
+    TimeoutError,
+    OSError,
+    httpx.TransportError,
+    httpx.TimeoutException,
+    RetryableEmailError,
+)
 
 
-@shared_task(ignore_result=True)
+@shared_task(ignore_result=False)
 def enqueue_email(
     *,
     event_type: str,
@@ -46,6 +62,28 @@ def enqueue_email(
                 "error": "Circuit open",
             },
         )
+        # AUDIT-028: page ops once per cooldown when mail is dropped.
+        from django.core.cache import cache
+        from django.conf import settings
+        from notifications.emit import emit
+
+        cooldown = int(getattr(settings, "EMAIL_CIRCUIT_COOLDOWN_SECONDS", 120) or 120)
+        if cache.add("email.circuit.open.alert", "1", timeout=cooldown):
+            emit(
+                event_type="email.circuit.open",
+                notify_admins=True,
+                role_scope="admin",
+                notification={
+                    "category": "securityAlerts",
+                    "kind": "alert",
+                    "title": "Email circuit open",
+                    "body": "Transactional email is paused; notices may be delayed.",
+                    "urgent": True,
+                    "href": "/admin/settings",
+                },
+                email=False,
+                idempotency_key=f"email.circuit.open:{timezone.now().strftime('%Y%m%d%H%M')}",
+            )
         return {"status": "circuit_open"}
 
     if EmailDelivery.objects.filter(
@@ -148,7 +186,7 @@ def enqueue_email(
 
 @shared_task(
     bind=True,
-    ignore_result=True,
+    ignore_result=False,
     autoretry_for=_RETRYABLE,
     retry_backoff=True,
     retry_backoff_max=600,

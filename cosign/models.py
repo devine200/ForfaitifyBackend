@@ -65,3 +65,14 @@ class CoSigner(UUIDModel):
 
     class Meta:
         ordering = ["created_at"]
+
+
+class DocuSignWebhookDelivery(UUIDModel):
+    """Durable DocuSign event dedupe (AUDIT-010)."""
+
+    event_id = models.CharField(max_length=128, unique=True)
+    envelope_id = models.CharField(max_length=128, blank=True, default="")
+    received_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-received_at"]

@@ -75,13 +75,13 @@ class Command(BaseCommand):
             get_or_create_balance(user)
 
         central = self._pool(
-            "West Africa Receivables",
+            "West Africa Invoices",
             Pool.Type.CENTRALIZED,
             investor_profile_a,
             admin,
             public=True,
             target=50_000_000,
-            strategy="Short receivables from verified merchants in Nigeria and Ghana.",
+            strategy="Short-term invoices from verified merchants in Nigeria and Ghana.",
         )
         custom = self._pool(
             "Harbor Custom Book",
@@ -90,7 +90,7 @@ class Command(BaseCommand):
             investor_a,
             public=False,
             target=20_000_000,
-            strategy="A single-investor book for Harbor Textiles receivables.",
+            strategy="A single-investor book for Harbor Textiles invoices.",
         )
         tier_30 = self._tier(central, "30 day", 30, 1200, 100_000, 2_000_000)
         self._tier(central, "60 day", 60, 1800, 200_000, 5_000_000)
@@ -281,7 +281,7 @@ class Command(BaseCommand):
         self._invoice(
             profile_a,
             "DEMO-INV-07",
-            "Rejected receivable",
+            "Rejected invoice",
             "Unknown buyer",
             300_000,
             250_000,
@@ -441,7 +441,7 @@ class Command(BaseCommand):
             2_500_000,
             BalanceTransaction.Type.POOL_ALLOCATE,
             now - timedelta(days=40),
-            "Allocated to West Africa Receivables",
+            "Allocated to West Africa Invoices",
             "demo-alloc-a-central",
             pool=central,
             debit=True,
@@ -461,7 +461,7 @@ class Command(BaseCommand):
             1_200_000,
             BalanceTransaction.Type.POOL_ALLOCATE,
             now - timedelta(days=12),
-            "Allocated to West Africa Receivables",
+            "Allocated to West Africa Invoices",
             "demo-alloc-b-central",
             pool=central,
             debit=True,
@@ -665,8 +665,14 @@ class Command(BaseCommand):
             user=user,
             verification_kind=kind,
         )
+        # is_fully_approved requires a bound provider session + matching admin decision.
+        session_id = f"demo-{kind or 'admin'}-{user.pk}"
         record.provider_status = ReviewStatus.APPROVED
         record.admin_status = ReviewStatus.APPROVED
+        record.provider_session_id = session_id
+        record.admin_decision_session_id = session_id
+        record.liveness_status = ReviewStatus.APPROVED
+        record.liveness_score = 99.0
         record.reviewed_at = timezone.now()
         record.save()
 

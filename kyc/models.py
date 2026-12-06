@@ -64,6 +64,10 @@ class KycRecord(UUIDModel):
     liveness_score = models.FloatField(null=True, blank=True)
     raw_webhook_payload = models.JSONField(null=True, blank=True)
     admin_notes = models.TextField(blank=True, default="")
+    # AUDIT-027: open provider sessions expire so zombies cannot block restarts.
+    provider_expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    # AUDIT-012: admin approval bound to a specific Didit session.
+    admin_decision_session_id = models.CharField(max_length=128, blank=True, default="")
 
     class Meta:
         ordering = ["-updated_at"]
@@ -79,7 +83,15 @@ class KycRecord(UUIDModel):
 
     @property
     def is_fully_approved(self) -> bool:
+        if (
+            self.provider_status != ReviewStatus.APPROVED
+            or self.admin_status != ReviewStatus.APPROVED
+        ):
+            return False
+        # AUDIT-012: admin approval must bind to the active provider session (no empty-session bypass).
+        if not self.provider_session_id:
+            return False
         return (
-            self.provider_status == ReviewStatus.APPROVED
-            and self.admin_status == ReviewStatus.APPROVED
+            bool(self.admin_decision_session_id)
+            and self.admin_decision_session_id == self.provider_session_id
         )

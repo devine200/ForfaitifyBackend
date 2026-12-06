@@ -1,4 +1,8 @@
-"""Supabase Auth client. Falls back to local stub when AUTH_STUB_MODE is allowed."""
+"""DEPRECATED (AUDIT-021 residual): Orphaned Supabase Auth helpers.
+
+Live authentication is Django passwords + local OTP + SimpleJWT (`accounts/views.py`).
+Importing this module in prod raises. Test-mode stubs remain for historical tests only.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +15,13 @@ import httpx
 from django.conf import settings
 from django.core.cache import cache
 
-from common.runtime import allow_auth_stub
+from common.runtime import allow_auth_stub, is_prod
+
+# AUDIT-021: prod import of this quarantined module fails closed.
+if is_prod():
+    raise RuntimeError(
+        "utils.supabase_auth is quarantined and must not be imported when FORFAITIFY_MODE=prod."
+    )
 
 
 def _use_stub() -> bool:

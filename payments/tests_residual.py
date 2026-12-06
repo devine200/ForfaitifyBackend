@@ -9,7 +9,7 @@ from rest_framework.test import APIClient
 from accounts.models import MerchantProfile
 from balances.services import get_or_create_balance
 from kyc.models import KycRecord, ReviewStatus, VerificationKind
-from payments.idempotency import create_payment_intent
+from payments.idempotency import create_payment_intent, existing_intent_response
 from payments.models import PaymentIntent
 
 User = get_user_model()
@@ -31,6 +31,8 @@ class DepositIdempotencyResidualTests(TestCase):
             verification_kind=VerificationKind.KYB,
             provider_status=ReviewStatus.APPROVED,
             admin_status=ReviewStatus.APPROVED,
+            provider_session_id="sess-test",
+            admin_decision_session_id="sess-test",
         )
         bal = get_or_create_balance(self.user)
         bal.available_cents = 0
@@ -84,3 +86,31 @@ class DepositIdempotencyResidualTests(TestCase):
         )
         self.assertTrue(existed)
         self.assertEqual(intent.id, again.id)
+
+    def test_existing_intent_response_rejects_kind_mismatch(self):
+        PaymentIntent.objects.create(
+            user=self.user,
+            kind=PaymentIntent.Kind.DEPOSIT,
+            amount_cents=1000,
+            currency="NGN",
+            status=PaymentIntent.Status.PENDING,
+            processor="dummy",
+            processor_ref="ref-kind",
+            idempotency_key="kind-key-1",
+        )
+        conflict = existing_intent_response(
+            "kind-key-1",
+            user_id=self.user.id,
+            amount_cents=1000,
+            kind=PaymentIntent.Kind.WITHDRAWAL,
+        )
+        self.assertIsNotNone(conflict)
+        self.assertEqual(conflict.status_code, 409)
+        ok = existing_intent_response(
+            "kind-key-1",
+            user_id=self.user.id,
+            amount_cents=1000,
+            kind=PaymentIntent.Kind.DEPOSIT,
+        )
+        self.assertIsNotNone(ok)
+        self.assertEqual(ok.status_code, 200)

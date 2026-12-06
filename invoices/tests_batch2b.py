@@ -128,6 +128,28 @@ class RepayPrincipalAndLedgerTests(TestCase):
             returns,
         )
 
+    def test_repay_burns_pool_principal_so_liquidity_is_not_recreated(self):
+        """AUDIT-001: repaid principal must leave PoolPosition, not become re-lendable."""
+        from invoices.services import _pool_available_liquidity_cents
+
+        pos = PoolPosition.objects.get(pool=self.pool, investor=self.investor)
+        self.assertEqual(pos.principal_cents, 500_000)
+        # One funded unrepaid invoice of 100k → free liquidity 400k.
+        self.assertEqual(_pool_available_liquidity_cents(self.pool), 400_000)
+
+        repay_invoice(self.invoice, 110_000, idempotency_key="repay-full", from_wallet=False)
+        self.invoice.refresh_from_db()
+        pos.refresh_from_db()
+        self.assertEqual(self.invoice.finance_step, Invoice.FinanceStep.FINANCE_REPAID)
+        # Principal leg (100k) burned from pool claims; interest (10k) is wallet yield only.
+        self.assertEqual(pos.principal_cents, 400_000)
+        # Deployed drops to 0 but principal also dropped by 100k → free still 400k, not 500k.
+        self.assertEqual(_pool_available_liquidity_cents(self.pool), 400_000)
+        inv_bal = get_or_create_balance(self.inv_user)
+        # Investor received principal + investor interest (platform may skim fee).
+        self.assertGreaterEqual(inv_bal.available_cents, 100_000)
+        self.assertLessEqual(inv_bal.available_cents, 110_000)
+
 
 @override_settings(FORFAITIFY_MODE="test", AUTH_STUB_MODE=True, CELERY_TASK_ALWAYS_EAGER=True)
 class FundInvoiceLockTests(TestCase):
@@ -148,7 +170,8 @@ class FundInvoiceLockTests(TestCase):
             auto_funding=True,
             allow_public=True,
         )
-        PoolPosition.objects.create(pool=self.pool, investor=self.investor, principal_cents=100_000)
+        # Principal high enough that 80_000 loan stays within default 15% exposure.
+        PoolPosition.objects.create(pool=self.pool, investor=self.investor, principal_cents=1_000_000)
         self.invoice = Invoice.objects.create(
             code="IN-FUND01",
             name="Fund me",
@@ -159,6 +182,7 @@ class FundInvoiceLockTests(TestCase):
             repayment_amount_cents=88_000,
             review_status=Invoice.ReviewStatus.APPROVED,
             finance_step=Invoice.FinanceStep.CREATED,
+            insurance_status=Invoice.InsuranceStatus.VERIFIED,
         )
 
     @patch("invoices.services.ensure_parties_verified")
@@ -183,6 +207,7 @@ class FundInvoiceLockTests(TestCase):
             repayment_amount_cents=88_000,
             review_status=Invoice.ReviewStatus.APPROVED,
             finance_step=Invoice.FinanceStep.CREATED,
+            insurance_status=Invoice.InsuranceStatus.VERIFIED,
         )
         fund_invoice(self.invoice, self.pool)
         with self.assertRaises(ValidationError):
@@ -246,6 +271,8 @@ class DepositIdempotencyRequiredTests(TestCase):
             verification_kind="kyb",
             provider_status=ReviewStatus.APPROVED,
             admin_status=ReviewStatus.APPROVED,
+            provider_session_id="sess-test",
+            admin_decision_session_id="sess-test",
         )
         self.client = APIClient()
         self.client.force_authenticate(user=self.user)

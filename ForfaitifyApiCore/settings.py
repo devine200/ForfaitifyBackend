@@ -12,10 +12,7 @@ load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-SECRET_KEY = os.getenv(
-    "DJANGO_SECRET_KEY",
-    "django-insecure-dev-only-change-me-forfaitify",
-)
+_SECRET_KEY_RAW = os.getenv("DJANGO_SECRET_KEY", "").strip()
 DEBUG = os.getenv("DJANGO_DEBUG", "True").lower() in ("1", "true", "yes")
 ALLOWED_HOSTS = [
     h.strip()
@@ -25,6 +22,11 @@ ALLOWED_HOSTS = [
     ).split(",")
     if h.strip()
 ]
+_INSECURE_SECRET_DEFAULTS = {
+    "",
+    "change-me",
+    "django-insecure-dev-only-change-me-forfaitify",
+}
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -86,8 +88,9 @@ TEMPLATES = [
 WSGI_APPLICATION = "ForfaitifyApiCore.wsgi.application"
 ASGI_APPLICATION = "ForfaitifyApiCore.asgi.application"
 
-# SQLite by default; set DATABASE_URL for Postgres (Docker / production).
+# DATABASE_URL → Postgres. Without it, SQLite is allowed only outside prod (or ALLOW_SQLITE=1).
 _DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+_ALLOW_SQLITE = os.getenv("ALLOW_SQLITE", "").strip().lower() in ("1", "true", "yes")
 if _DATABASE_URL:
     import dj_database_url
 
@@ -138,6 +141,7 @@ CORS_ALLOW_CREDENTIALS = True
 # Deposit/withdraw send Idempotency-Key; default CORS header list omits it.
 CORS_ALLOW_HEADERS = list(default_headers) + [
     "idempotency-key",
+    "x-csrftoken",  # AUDIT-036 double-submit on cookie refresh/logout
 ]
 
 REST_FRAMEWORK = {
@@ -156,7 +160,8 @@ REST_FRAMEWORK = {
 }
 
 SIMPLE_JWT = {
-    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=60),
+    # AUDIT-019: short-lived in-memory access JWT (XSS blast radius).
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=5),
     "REFRESH_TOKEN_LIFETIME": timedelta(days=7),
     "ROTATE_REFRESH_TOKENS": True,
     "BLACKLIST_AFTER_ROTATION": True,
@@ -171,7 +176,13 @@ else:
     REFRESH_COOKIE_SAMESITE = "Lax" if DEBUG else "Strict"
 
 # Runtime mode (independent of DJANGO_DEBUG). test = stubs/dummy allowed; prod = live rails only.
-_forfaitify_mode = os.getenv("FORFAITIFY_MODE", "test").strip().lower()
+# AUDIT-020 residual: require an explicit FORFAITIFY_MODE (no silent default).
+_forfaitify_mode_raw = os.getenv("FORFAITIFY_MODE")
+if _forfaitify_mode_raw is None or not str(_forfaitify_mode_raw).strip():
+    raise ImproperlyConfigured(
+        "FORFAITIFY_MODE must be set explicitly to 'test' or 'prod'."
+    )
+_forfaitify_mode = str(_forfaitify_mode_raw).strip().lower()
 if _forfaitify_mode not in ("test", "prod"):
     raise ImproperlyConfigured("FORFAITIFY_MODE must be 'test' or 'prod'.")
 FORFAITIFY_MODE = _forfaitify_mode
@@ -209,7 +220,24 @@ PAYMENT_PROCESSOR = os.getenv("PAYMENT_PROCESSOR", "dummy").strip().lower() or "
 # Webhook secret is required in both modes. Test gets a documented local default when unset.
 _payment_webhook_secret = os.getenv("PAYMENT_WEBHOOK_SECRET", "").strip()
 if not _payment_webhook_secret and FORFAITIFY_MODE == "test":
-    _payment_webhook_secret = "local-dev-webhook-secret"
+    # AUDIT-026: no shared repo constant — derive per machine from SECRET_KEY.
+    import hashlib as _hashlib
+
+    _payment_webhook_secret = "test-only-" + _hashlib.sha256(
+        (_SECRET_KEY_RAW or "dev").encode()
+    ).hexdigest()[:32]
+# AUDIT-026: refuse documented insecure literal secrets (including empty outside test).
+if not _payment_webhook_secret:
+    raise ImproperlyConfigured("PAYMENT_WEBHOOK_SECRET is required.")
+if _payment_webhook_secret.lower() in (
+    "local-dev-payment-webhook",
+    "local-dev-webhook-secret",
+    "changeme",
+    "secret",
+    "test",
+    "webhook",
+):
+    raise ImproperlyConfigured("PAYMENT_WEBHOOK_SECRET is an insecure literal; set a strong secret.")
 PAYMENT_WEBHOOK_SECRET = _payment_webhook_secret
 # When True (test + dummy only): credit on create. Default False → pending + visible webhook settle.
 PAYMENT_DUMMY_INSTANT_SETTLE = os.getenv(
@@ -228,13 +256,44 @@ DOCUSIGN_INTEGRATION_KEY = os.getenv("DOCUSIGN_INTEGRATION_KEY", "")
 DOCUSIGN_USER_ID = os.getenv("DOCUSIGN_USER_ID", "")
 DOCUSIGN_ACCOUNT_ID = os.getenv("DOCUSIGN_ACCOUNT_ID", "")
 DOCUSIGN_BASE_URL = os.getenv("DOCUSIGN_BASE_URL", "")
+# Bearer token from JWT auth exchange; required for COSIGN_MODE=live envelope create.
+DOCUSIGN_ACCESS_TOKEN = os.getenv("DOCUSIGN_ACCESS_TOKEN", "")
 _docusign_webhook_secret = os.getenv("DOCUSIGN_WEBHOOK_SECRET", "").strip()
 if not _docusign_webhook_secret and FORFAITIFY_MODE == "test" and COSIGN_MODE == "stub":
-    _docusign_webhook_secret = "local-dev-docusign-secret"
+    import hashlib as _hashlib
+
+    _docusign_webhook_secret = "test-only-docusign-" + _hashlib.sha256(
+        (_SECRET_KEY_RAW or "dev").encode()
+    ).hexdigest()[:32]
+# AUDIT-026: refuse insecure literal DocuSign webhook secrets.
+if _docusign_webhook_secret.lower() in (
+    "local-dev-docusign-secret",
+    "changeme",
+    "secret",
+    "test",
+    "webhook",
+):
+    raise ImproperlyConfigured(
+        "DOCUSIGN_WEBHOOK_SECRET is an insecure literal; set a strong secret."
+    )
 DOCUSIGN_WEBHOOK_SECRET = _docusign_webhook_secret
 
 # Fail closed for customer-facing deployments (independent of DJANGO_DEBUG).
 if FORFAITIFY_MODE == "prod":
+    if _SECRET_KEY_RAW in _INSECURE_SECRET_DEFAULTS or _SECRET_KEY_RAW.startswith("django-insecure"):
+        raise ImproperlyConfigured(
+            "DJANGO_SECRET_KEY must be a strong non-default value when FORFAITIFY_MODE=prod."
+        )
+    if DEBUG:
+        raise ImproperlyConfigured("DJANGO_DEBUG must be False when FORFAITIFY_MODE=prod.")
+    if not _DATABASE_URL and not _ALLOW_SQLITE:
+        raise ImproperlyConfigured(
+            "DATABASE_URL is required when FORFAITIFY_MODE=prod (or set ALLOW_SQLITE=1 explicitly)."
+        )
+    if not _DATABASE_URL and _ALLOW_SQLITE:
+        raise ImproperlyConfigured(
+            "ALLOW_SQLITE is refused when FORFAITIFY_MODE=prod; set DATABASE_URL."
+        )
     if PAYMENT_PROCESSOR == "dummy":
         raise ImproperlyConfigured(
             "PAYMENT_PROCESSOR=dummy is refused when FORFAITIFY_MODE=prod."
@@ -254,10 +313,24 @@ if FORFAITIFY_MODE == "prod":
         raise ImproperlyConfigured(
             "DOCUSIGN_WEBHOOK_SECRET is required when FORFAITIFY_MODE=prod."
         )
+    SECURE_SSL_REDIRECT = os.getenv("SECURE_SSL_REDIRECT", "True").lower() in ("1", "true", "yes")
+    SECURE_HSTS_SECONDS = int(os.getenv("SECURE_HSTS_SECONDS", "31536000"))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    CSRF_TRUSTED_ORIGINS = [
+        o.strip()
+        for o in os.getenv("CSRF_TRUSTED_ORIGINS", "").split(",")
+        if o.strip()
+    ]
 elif not PAYMENT_WEBHOOK_SECRET:
     raise ImproperlyConfigured(
         "PAYMENT_WEBHOOK_SECRET is required (set it, or use FORFAITIFY_MODE=test for the local default)."
     )
+
+# Test/local may use the documented insecure key; prod already refused above.
+SECRET_KEY = _SECRET_KEY_RAW or "django-insecure-dev-only-change-me-forfaitify"
 
 DEFAULT_CURRENCY = os.getenv("DEFAULT_CURRENCY", "NGN").upper()
 
@@ -332,11 +405,51 @@ CELERY_TASK_ALWAYS_EAGER = os.getenv("CELERY_TASK_ALWAYS_EAGER", "False").lower(
 # AUDIT-027: eager Celery is local-only; refuse it when DEBUG is off.
 if CELERY_TASK_ALWAYS_EAGER and not DEBUG:
     raise ImproperlyConfigured("CELERY_TASK_ALWAYS_EAGER must be false when DEBUG is off.")
+# AUDIT-006: prod and out-of-process Celery require a shared Redis broker/cache/channels.
+if FORFAITIFY_MODE == "prod" and not REDIS_URL:
+    raise ImproperlyConfigured("REDIS_URL is required when FORFAITIFY_MODE=prod.")
+if (
+    not REDIS_URL
+    and not CELERY_TASK_ALWAYS_EAGER
+    and FORFAITIFY_MODE != "test"
+):
+    raise ImproperlyConfigured(
+        "REDIS_URL is required when Celery runs out-of-process (worker/beat). "
+        "Use CELERY_TASK_ALWAYS_EAGER=True only for single-process local/test, "
+        "or set REDIS_URL for worker+beat."
+    )
 CELERY_TASK_EAGER_PROPAGATES = True
+# AUDIT-044: stub auth cannot ride a live PSP.
+if AUTH_STUB_MODE and PAYMENT_PROCESSOR != "dummy":
+    raise ImproperlyConfigured(
+        "AUTH_STUB_MODE requires PAYMENT_PROCESSOR=dummy."
+    )
+PLATFORM_LEDGER_USER_ID = os.getenv("PLATFORM_LEDGER_USER_ID", "").strip()
+# AUDIT-024: prod must route fee/lateness cash to a real platform ledger user.
+# Create with: python manage.py platform_ledger create
+if FORFAITIFY_MODE == "prod" and not PLATFORM_LEDGER_USER_ID:
+    raise ImproperlyConfigured(
+        "PLATFORM_LEDGER_USER_ID is required when FORFAITIFY_MODE=prod."
+    )
+# AUDIT-015: API-only deploys are refused by /health/background (missing Beat markers).
+# Ship worker + beat sharing REDIS_URL + DATABASE_URL; probe healthcheckPath=/health/background.
+# AUDIT-040: refuse SQLite + out-of-process Celery (writer locks / silent sweep loss).
+import sys as _sys
+
+_running_celery = any("celery" in a for a in _sys.argv)
+_using_sqlite = (DATABASES.get("default") or {}).get("ENGINE", "").endswith("sqlite3")
+if _using_sqlite and (_running_celery or (not CELERY_TASK_ALWAYS_EAGER and FORFAITIFY_MODE != "test")):
+    raise ImproperlyConfigured(
+        "PostgreSQL DATABASE_URL is required for out-of-process Celery. "
+        "Use CELERY_TASK_ALWAYS_EAGER=True only for single-process local/test, "
+        "or set DATABASE_URL."
+    )
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
 CELERY_TIMEZONE = TIME_ZONE
+from celery.schedules import crontab
+
 CELERY_BEAT_SCHEDULE = {
     "auto-repay-due-invoices": {
         "task": "invoices.tasks.sweep_auto_repayments",
@@ -344,11 +457,11 @@ CELERY_BEAT_SCHEDULE = {
     },
     "accrue-lateness-fees": {
         "task": "invoices.tasks.accrue_lateness_fees_task",
-        "schedule": 86400.0,  # daily
+        "schedule": crontab(hour=0, minute=15),  # daily UTC
     },
     "send-repayment-reminders": {
         "task": "invoices.tasks.send_repayment_reminders_task",
-        "schedule": 86400.0,  # daily
+        "schedule": crontab(hour=1, minute=0),  # daily UTC
     },
     # AUDIT-015 / 016
     "roll-epochs": {
@@ -358,6 +471,23 @@ CELERY_BEAT_SCHEDULE = {
     "expire-payment-intents": {
         "task": "payments.tasks.expire_payment_intents",
         "schedule": 300.0,  # every 5 minutes (warn + expire)
+    },
+    "reconcile-processing-payouts": {
+        "task": "payments.tasks.reconcile_processing_payouts",
+        "schedule": 300.0,  # every 5 minutes — verify then settle/reject
+    },
+    "expire-open-kyc-sessions": {
+        "task": "kyc.tasks.expire_open_kyc_sessions",
+        "schedule": 3600.0,  # hourly
+    },
+    # AUDIT-027
+    "pull-kyc-session-status": {
+        "task": "kyc.tasks.pull_kyc_session_status",
+        "schedule": 900.0,  # every 15 minutes
+    },
+    "admin-kyc-pending-sla-digest": {
+        "task": "kyc.tasks.admin_kyc_pending_sla_digest",
+        "schedule": crontab(hour=8, minute=0),  # daily UTC
     },
 }
 

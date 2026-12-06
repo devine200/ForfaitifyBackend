@@ -1,5 +1,6 @@
 from django.db.models import Q, Sum
-from rest_framework import generics
+from django.http import FileResponse, Http404
+from rest_framework import generics, permissions
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -340,7 +341,10 @@ class MerchantRepayView(APIView):
                 status=400,
             )
         prior = existing_intent_response(
-            idem, user_id=request.user.id, amount_cents=amount
+            idem,
+            user_id=request.user.id,
+            amount_cents=amount,
+            kind=PaymentIntent.Kind.REPAYMENT,
         )
         if prior is not None:
             return prior
@@ -459,7 +463,10 @@ class MerchantBuyerSettlementView(APIView):
                 status=400,
             )
         prior = existing_intent_response(
-            idem, user_id=request.user.id, amount_cents=face
+            idem,
+            user_id=request.user.id,
+            amount_cents=face,
+            kind=PaymentIntent.Kind.BUYER_SETTLEMENT,
         )
         if prior is not None:
             return prior
@@ -733,8 +740,15 @@ class InvestorOwnerFundInvoiceView(APIView):
         from django.conf import settings
         from django.db import transaction
         from rest_framework import status as http_status
+        from rest_framework.exceptions import ValidationError as DRFValidationError
 
+        from invoices.services import _assert_fundable
         from payments.expiry import intent_expiry_at
+        from payments.idempotency import (
+            create_payment_intent,
+            existing_intent_response,
+            resolve_idempotency_key,
+        )
         from payments.models import PaymentIntent
         from payments.serializers import PaymentIntentSerializer
         from payments.views import _settle_invoice_fund
@@ -744,9 +758,11 @@ class InvestorOwnerFundInvoiceView(APIView):
         ser.is_valid(raise_exception=True)
         investor = request.user.investor_profile
 
+        # AUDIT-009: create the PaymentIntent inside the same lock window as the
+        # open-intent check so concurrent double-clicks cannot mint two checkouts.
         with transaction.atomic():
             invoice = (
-                Invoice.objects.select_for_update()
+                Invoice.objects.select_for_update(of=("self",))
                 .select_related("pool", "pool__owner_investor")
                 .get(pk=pk)
             )
@@ -768,6 +784,10 @@ class InvestorOwnerFundInvoiceView(APIView):
                     {"detail": "Invoice must be approved before funding."},
                     status=400,
                 )
+            try:
+                _assert_fundable(invoice)
+            except DRFValidationError as exc:
+                return Response(exc.detail, status=400)
 
             amount = int(invoice.loan_amount_cents)
             if amount <= 0:
@@ -795,24 +815,21 @@ class InvestorOwnerFundInvoiceView(APIView):
                     status=400,
                 )
 
-            # AUDIT-023: one stable attempt key; bump suffix only after reject/expire.
-            from payments.idempotency import (
-                existing_intent_response,
-                resolve_idempotency_key,
-            )
-
             client_idem = resolve_idempotency_key(
                 request, ser.validated_data.get("idempotency_key")
             )
-            base_idem = f"inv-fund-{invoice.id}"
+            base_idem = f"owner-fund:{invoice.id}"
             prior_count = PaymentIntent.objects.filter(
                 invoice=invoice, kind=PaymentIntent.Kind.INVOICE_FUND
             ).count()
             idem = client_idem or (
-                base_idem if prior_count == 0 else f"{base_idem}-{prior_count + 1}"
+                base_idem if prior_count == 0 else f"{base_idem}:{prior_count + 1}"
             )
             existing_resp = existing_intent_response(
-                idem, user_id=request.user.id, amount_cents=amount
+                idem,
+                user_id=request.user.id,
+                amount_cents=amount,
+                kind=PaymentIntent.Kind.INVOICE_FUND,
             )
             if existing_resp is not None:
                 existing = PaymentIntent.objects.filter(idempotency_key=idem).first()
@@ -820,9 +837,31 @@ class InvestorOwnerFundInvoiceView(APIView):
                     PaymentIntent.Status.EXPIRED,
                     PaymentIntent.Status.REJECTED,
                 ):
-                    idem = f"{base_idem}-{prior_count + 1}"
+                    idem = f"{base_idem}:{prior_count + 1}"
                 else:
                     return existing_resp
+
+            intent, existed = create_payment_intent(
+                user=request.user,
+                kind=PaymentIntent.Kind.INVOICE_FUND,
+                amount_cents=amount,
+                currency=settings.DEFAULT_CURRENCY,
+                invoice=invoice,
+                status=PaymentIntent.Status.PENDING,
+                processor=getattr(settings, "PAYMENT_PROCESSOR", "dummy"),
+                processor_ref="",
+                idempotency_key=idem,
+                expires_at=intent_expiry_at(PaymentIntent.Kind.INVOICE_FUND),
+                meta={
+                    "purpose": "invoice_fund",
+                    "invoice_id": str(invoice.id),
+                    "pool_id": str(invoice.pool_id),
+                },
+            )
+            if existed:
+                return Response(PaymentIntentSerializer(intent).data)
+            invoice_id = invoice.id
+            pool_id = invoice.pool_id
 
         result = payment_util.create_deposit(
             str(request.user.id),
@@ -832,32 +871,21 @@ class InvestorOwnerFundInvoiceView(APIView):
             customer_email=getattr(request.user, "email", None),
         )
         if not result.success or result.status == "rejected":
+            intent.status = PaymentIntent.Status.REJECTED
+            intent.meta = {**(intent.meta or {}), "create_error": result.message}
+            intent.save(update_fields=["status", "meta", "updated_at"])
             return Response(
                 {"detail": result.message or "Funding checkout could not be created."},
                 status=400,
             )
-        meta = dict(result.raw or {})
-        meta["purpose"] = "invoice_fund"
-        meta["invoice_id"] = str(invoice.id)
-        meta["pool_id"] = str(invoice.pool_id)
-        # Always create as PENDING; settle marks SUCCESSFUL after funding (AUDIT-023).
-        from payments.idempotency import create_payment_intent
 
-        intent, existed = create_payment_intent(
-            user=request.user,
-            kind=PaymentIntent.Kind.INVOICE_FUND,
-            amount_cents=amount,
-            currency=settings.DEFAULT_CURRENCY,
-            invoice=invoice,
-            status=PaymentIntent.Status.PENDING,
-            processor=result.processor,
-            processor_ref=result.processor_ref,
-            idempotency_key=idem,
-            expires_at=intent_expiry_at(PaymentIntent.Kind.INVOICE_FUND),
-            meta=meta,
-        )
-        if existed:
-            return Response(PaymentIntentSerializer(intent).data)
+        meta = dict(intent.meta or {})
+        meta.update(result.raw or {})
+        meta["purpose"] = "invoice_fund"
+        meta["invoice_id"] = str(invoice_id)
+        meta["pool_id"] = str(pool_id)
+        intent.processor = result.processor
+        intent.processor_ref = result.processor_ref or ""
         if result.checkout_url or result.status == "pending":
             base = settings.FRONTEND_BASE_URL.rstrip("/")
             meta["checkout_url"] = (
@@ -867,8 +895,8 @@ class InvestorOwnerFundInvoiceView(APIView):
             if "payment=" not in meta["checkout_url"]:
                 sep = "&" if "?" in meta["checkout_url"] else "?"
                 meta["checkout_url"] = f"{meta['checkout_url']}{sep}payment={intent.id}"
-            intent.meta = meta
-            intent.save(update_fields=["meta", "updated_at"])
+        intent.meta = meta
+        intent.save(update_fields=["processor", "processor_ref", "meta", "updated_at"])
 
         if result.status == "successful":
             _settle_invoice_fund(intent)
@@ -881,7 +909,8 @@ class InvestorOwnerFundInvoiceView(APIView):
 
 
 class AdminDashboardView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("dashboard.view",)
 
     def get(self, request):
         from balances.activity import interest_series_for, percent_change, period_bounds, return_queryset
@@ -944,7 +973,15 @@ class AdminDashboardView(APIView):
                     review_status=Invoice.ReviewStatus.PENDING_REVIEW
                 ).count(),
                 "overdue_count": Invoice.objects.filter(repayment_state="overdue").count(),
-                "outstanding_cents": Invoice.objects.aggregate(s=Sum("outstanding_cents"))["s"] or 0,
+                "overdue_cents": Invoice.objects.filter(repayment_state="overdue").aggregate(
+                    s=Sum("outstanding_cents")
+                )["s"]
+                or 0,
+                "pending_review_cents": Invoice.objects.filter(
+                    review_status=Invoice.ReviewStatus.PENDING_REVIEW
+                ).aggregate(s=Sum("loan_amount_cents"))["s"]
+                or 0,
+                "outstanding_cents": deployed,
                 "pending_withdrawals": pending.count(),
                 "pending_withdrawal_cents": pending.aggregate(s=Sum("amount_cents"))["s"] or 0,
                 "period_label": "30D",
@@ -964,7 +1001,8 @@ class AdminDashboardView(APIView):
 
 
 class AdminInvoiceListView(generics.ListAPIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("invoices.read",)
     serializer_class = InvoiceSerializer
 
     def get_queryset(self):
@@ -987,7 +1025,8 @@ class AdminInvoiceListView(generics.ListAPIView):
 
 
 class AdminInvoiceDetailView(generics.RetrieveAPIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("invoices.read",)
     serializer_class = InvoiceSerializer
     queryset = Invoice.objects.prefetch_related("documents", "cosigners")
 
@@ -1038,3 +1077,49 @@ class AdminInvoiceFundView(APIView):
             pool = Pool.objects.get(pk=pool_id)
         fund_invoice(invoice, pool)
         return Response(InvoiceSerializer(invoice).data)
+
+
+class InvoiceDocumentDownloadView(APIView):
+    """AUDIT-005: serve invoice documents only to authorized parties."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, doc_id):
+        from invoices.services import (
+            user_can_access_invoice_investor,
+            user_can_access_invoice_merchant,
+        )
+
+        doc = (
+            InvoiceDocument.objects.select_related(
+                "invoice__merchant__user", "invoice__pool"
+            )
+            .filter(pk=doc_id)
+            .first()
+        )
+        if doc is None:
+            raise Http404()
+        invoice = doc.invoice
+        user = request.user
+        allowed = False
+        if getattr(user, "is_admin", False):
+            # AUDIT-018: admin document access requires invoices.read.
+            from common.permissions import user_has_admin_capability
+
+            allowed = user_has_admin_capability(user, "invoices.read")
+        elif user_can_access_invoice_merchant(user, invoice):
+            allowed = True
+        elif user_can_access_invoice_investor(user, invoice):
+            allowed = True
+        if not allowed:
+            raise Http404()
+        if str(doc.visibility or "").lower() == "redacted" and not getattr(
+            user, "is_admin", False
+        ):
+            raise Http404()
+        try:
+            handle = doc.file.open("rb")
+        except Exception as exc:  # noqa: BLE001
+            raise Http404() from exc
+        filename = doc.name or "document"
+        return FileResponse(handle, as_attachment=True, filename=filename)

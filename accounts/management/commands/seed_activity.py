@@ -148,7 +148,7 @@ class Command(BaseCommand):
             central.created_by = admin_user
             central.countries = ["Nigeria", "Ghana"]
             central.industries = ["Agriculture", "Manufacturing", "Trade"]
-            central.strategy = "Shared receivables pool for activity seed data."
+            central.strategy = "Shared invoice pool for activity seed data."
             central.min_deposit_cents = 100_000
             central.target_size_cents = 50_000_000
             central.exposure_limit_percent = 15

@@ -4,6 +4,19 @@ from django.db import models
 from common.models import UUIDModel
 
 
+class PaymentWebhookDelivery(UUIDModel):
+    """Durable webhook event dedupe (AUDIT-032 / AUDIT-005 residual)."""
+
+    event_id = models.CharField(max_length=128, unique=True)
+    processor_ref = models.CharField(max_length=255, blank=True, default="")
+    received_at = models.DateTimeField(auto_now_add=True)
+    # Null until the event is applied to a terminal intent state (allows soft-fail retry).
+    applied_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-received_at"]
+
+
 class PayoutMethod(UUIDModel):
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -79,3 +92,30 @@ class PaymentIntent(UUIDModel):
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [
+            # AUDIT-019: non-blank processor refs must be unique.
+            models.UniqueConstraint(
+                fields=["processor_ref"],
+                condition=~models.Q(processor_ref=""),
+                name="paymentintent_processor_ref_unique_nonblank",
+            ),
+            # AUDIT-007/008: at most one open repayment / buyer settlement per invoice.
+            models.UniqueConstraint(
+                fields=["invoice"],
+                condition=models.Q(
+                    kind="repayment",
+                    status__in=["pending", "processing"],
+                )
+                & ~models.Q(invoice=None),
+                name="one_open_repayment_per_invoice",
+            ),
+            models.UniqueConstraint(
+                fields=["invoice"],
+                condition=models.Q(
+                    kind="buyer_settle",
+                    status__in=["pending", "processing"],
+                )
+                & ~models.Q(invoice=None),
+                name="one_open_buyer_settle_per_invoice",
+            ),
+        ]

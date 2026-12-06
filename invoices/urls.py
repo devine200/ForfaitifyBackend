@@ -3,6 +3,7 @@ from django.urls import path
 from invoices import views
 
 urlpatterns = [
+    path("invoices/documents/<uuid:doc_id>/download", views.InvoiceDocumentDownloadView.as_view()),
     path("merchant/dashboard", views.MerchantDashboardView.as_view()),
     path("merchant/invoices", views.MerchantInvoiceListCreateView.as_view()),
     path("merchant/invoices/<uuid:pk>", views.MerchantInvoiceDetailView.as_view()),

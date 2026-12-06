@@ -1,3 +1,5 @@
+from datetime import timedelta
+
 from django.contrib.auth import get_user_model
 from django.utils import timezone
 from rest_framework import generics, permissions, status
@@ -9,6 +11,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from accounts.auth_cookies import (
     clear_refresh_cookie,
     read_refresh_token,
+    require_cookie_csrf,
     set_refresh_cookie,
 )
 from accounts.models import EmailOtp, NotificationPreference, UserSession
@@ -261,6 +264,26 @@ class LogoutView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
+        # AUDIT-036: Origin allowlist + double-submit CSRF for cookie logout.
+        from django.conf import settings
+
+        from common.runtime import is_prod
+
+        origin = (request.headers.get("Origin") or "").strip()
+        allowed = set(getattr(settings, "CORS_ALLOWED_ORIGINS", []) or [])
+        front = (getattr(settings, "FRONTEND_BASE_URL", "") or "").rstrip("/")
+        if front:
+            allowed.add(front)
+        if is_prod() and not origin:
+            return Response(
+                {"detail": "Origin required.", "code": "origin_required"},
+                status=403,
+            )
+        if origin and allowed and origin.rstrip("/") not in {o.rstrip("/") for o in allowed}:
+            return Response({"detail": "Origin not allowed.", "code": "origin_denied"}, status=403)
+        csrf_fail = require_cookie_csrf(request)
+        if csrf_fail is not None:
+            return csrf_fail
         refresh = read_refresh_token(request)
         if refresh:
             try:
@@ -462,12 +485,46 @@ class NotificationPreferenceView(APIView):
         return Response(NotificationPreferenceSerializer(out, many=True).data)
 
 
+class WsTicketView(APIView):
+    """Mint a single-use cache ticket for WebSocket auth (AUDIT-012 residual)."""
+
+    def post(self, request):
+        import secrets
+
+        from django.core.cache import cache
+
+        ticket = secrets.token_urlsafe(32)
+        # Single-use: consumer deletes on resolve. TTL covers connect race only.
+        cache.set(f"ws_ticket:{ticket}", str(request.user.id), timeout=60)
+        return Response({"ticket": ticket})
+
+
 class RefreshView(APIView):
     """Rotate refresh from HttpOnly cookie (preferred) or request body."""
 
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
+        # AUDIT-036: Origin allowlist; require Origin in prod (cookie CSRF substitute).
+        from django.conf import settings
+
+        from common.runtime import is_prod
+
+        origin = (request.headers.get("Origin") or "").strip()
+        allowed = set(getattr(settings, "CORS_ALLOWED_ORIGINS", []) or [])
+        front = (getattr(settings, "FRONTEND_BASE_URL", "") or "").rstrip("/")
+        if front:
+            allowed.add(front)
+        if is_prod() and not origin:
+            return Response(
+                {"detail": "Origin required.", "code": "origin_required"},
+                status=403,
+            )
+        if origin and allowed and origin.rstrip("/") not in {o.rstrip("/") for o in allowed}:
+            return Response({"detail": "Origin not allowed.", "code": "origin_denied"}, status=403)
+        csrf_fail = require_cookie_csrf(request)
+        if csrf_fail is not None:
+            return csrf_fail
         refresh = read_refresh_token(request)
         if not refresh:
             return Response(

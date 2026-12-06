@@ -115,6 +115,7 @@ def emit(
     idempotency_key: str | None = None,
     room: str | None = None,
     email_context: dict[str, Any] | None = None,
+    admin_notification: dict[str, Any] | None = None,
 ) -> Notification | None:
     """
     Persist optional notification, then after commit push WS invalidate and enqueue email.
@@ -132,6 +133,7 @@ def emit(
         recipient_ids.extend(admin_ids)
 
     keys = normalize_keys(invalidate)
+    admin_payloads: list[dict] = []
     created: Notification | None = None
     notif_payload: dict | None = None
 
@@ -151,6 +153,25 @@ def emit(
             )
             data = NotificationSerializer(created).data
             notif_payload = {**data, "user_id": str(user.id)}
+            if "notifications" not in {k["key"] for k in keys}:
+                keys.append({"key": "notifications"})
+
+    # Admin copy of an event that is written for another user. Written for the admin
+    # (what to do and where to go), not for the merchant or investor.
+    if notify_admins and admin_notification and user is not None:
+        for admin in User.objects.filter(is_admin=True, is_active=True):
+            n = Notification.objects.create(
+                user=admin,
+                role_scope=Notification.RoleScope.ADMIN,
+                category=admin_notification.get("category", "operations"),
+                kind=admin_notification.get("kind", Notification.Kind.WARN),
+                title=admin_notification["title"],
+                body=admin_notification.get("body", ""),
+                urgent=bool(admin_notification.get("urgent", False)),
+                href=admin_notification.get("href", ""),
+            )
+            data = NotificationSerializer(n).data
+            admin_payloads.append({**data, "user_id": str(admin.id)})
             if "notifications" not in {k["key"] for k in keys}:
                 keys.append({"key": "notifications"})
 

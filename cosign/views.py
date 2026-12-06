@@ -1,12 +1,14 @@
 import secrets
 from datetime import timedelta
 
+from django.db import models
 from django.utils import timezone
 from rest_framework import generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from common.permissions import HasApprovedKyb, IsAdmin, IsMerchant
+from common.permissions import HasAdminCapability, HasApprovedKyb, IsAdmin, IsMerchant
+from common.runtime import allow_cosign_stub
 from cosign.models import AgreementTemplate, CoSigner, CosignInvite
 from cosign.serializers import (
     AgreementTemplateSerializer,
@@ -21,7 +23,8 @@ from utils import docusign
 
 
 class AgreementTemplateListCreateView(generics.ListCreateAPIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("fees.manage",)
     serializer_class = AgreementTemplateSerializer
     queryset = AgreementTemplate.objects.all()
 
@@ -30,7 +33,8 @@ class AgreementTemplateListCreateView(generics.ListCreateAPIView):
 
 
 class AgreementTemplateUpdateView(generics.UpdateAPIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("fees.manage",)
     serializer_class = AgreementTemplateSerializer
     queryset = AgreementTemplate.objects.all()
 
@@ -56,6 +60,13 @@ class InviteCoSignerView(APIView):
         if not data.get("email") and not data.get("name"):
             return Response({"detail": "Provide email or name."}, status=400)
 
+        # AUDIT-011: merchant cannot invite themselves as the second party.
+        invitee_email = (data.get("email") or "").strip().lower()
+        if not invitee_email:
+            return Response({"detail": "Invitee email is required."}, status=400)
+        if invitee_email == (request.user.email or "").strip().lower():
+            return Response({"detail": "Cannot invite your own email as cosigner."}, status=400)
+
         token = secrets.token_urlsafe(24)
         invite = CosignInvite.objects.create(
             token=token,
@@ -70,17 +81,29 @@ class InviteCoSignerView(APIView):
             template = AgreementTemplate.objects.filter(id=data["template_id"]).first()
         else:
             template = AgreementTemplate.objects.filter(is_active=True).order_by("-version").first()
+        docusign_tid = (template.docusign_template_id if template else "") or ""
+        if not docusign_tid.strip() and not allow_cosign_stub():
+            return Response(
+                {
+                    "detail": "An active DocuSign template_id is required for live co-sign.",
+                    "code": "template_required",
+                },
+                status=400,
+            )
 
         from django.conf import settings
 
         return_url = f"{settings.FRONTEND_BASE_URL.rstrip('/')}/cosign/complete"
-        envelope = docusign.create_envelope(
-            template_id=template.docusign_template_id if template else None,
-            signer_email=invite.invitee_email or "signer@example.com",
-            signer_name=invite.invitee_name or "Co-signer",
-            document_name=f"Co-sign {invoice.code}",
-            return_url=return_url,
-        )
+        try:
+            envelope = docusign.create_envelope(
+                template_id=docusign_tid or None,
+                signer_email=invite.invitee_email or "signer@example.com",
+                signer_name=invite.invitee_name or "Co-signer",
+                document_name=f"Co-sign {invoice.code}",
+                return_url=return_url,
+            )
+        except RuntimeError as exc:
+            return Response({"detail": str(exc)}, status=502)
         cosigner = CoSigner.objects.create(
             invoice=invoice,
             invite=invite,
@@ -117,7 +140,7 @@ class InviteCoSignerView(APIView):
                 "title": f"Co-sign requested for {invoice.code}",
                 "body": (
                     f"{invite.inviter.business_name or request.user.full_name} invited you "
-                    f"to co-sign a receivable on Forfaitify."
+                    f"to co-sign an invoice on Forfaitify."
                 ),
                 "href": invite_href,
                 "invoice_code": invoice.code,
@@ -126,11 +149,11 @@ class InviteCoSignerView(APIView):
                 "cta_label": "Review and sign",
             },
         )
+        # AUDIT-011: never return invitee signing_url to the merchant — email only.
         return Response(
             {
                 "invite": CosignInviteSerializer(invite).data,
                 "cosigner": CoSignerSerializer(cosigner).data,
-                "signing_url": envelope.signing_url,
             },
             status=status.HTTP_201_CREATED,
         )
@@ -185,27 +208,62 @@ class StartSigningView(APIView):
     permission_classes = [IsMerchant, HasApprovedKyb]
 
     def post(self, request, pk):
-        cosigner = CoSigner.objects.select_related("invite", "invoice").get(pk=pk)
+        # AUDIT-038: filter first — unauthorized gets 404 (no existence leak).
+        cosigner = (
+            CoSigner.objects.select_related("invite", "invoice")
+            .filter(pk=pk)
+            .filter(
+                models.Q(party_user=request.user)
+                | models.Q(invite__invitee_email__iexact=request.user.email)
+            )
+            .first()
+        )
+        if cosigner is None:
+            return Response({"detail": "Not found."}, status=404)
+        if cosigner.invite_id and cosigner.invite.expires_at and cosigner.invite.expires_at < timezone.now():
+            return Response({"detail": "Invite expired."}, status=400)
         if cosigner.status == CoSigner.Status.SIGNED:
             return Response(
                 {"detail": "This party has already signed.", "code": "already_signed"},
                 status=400,
             )
-        # Only the party for this cosigner slot may start signing (not the invoice owner
-        # re-opening another party's envelope).
-        allowed = cosigner.party_user_id == request.user.id or (
-            cosigner.invite_id
-            and cosigner.invite.invitee_email
-            and cosigner.invite.invitee_email.lower() == request.user.email.lower()
-        )
-        if not allowed:
-            return Response({"detail": "Not allowed to sign this request."}, status=403)
         from django.conf import settings
 
+        template = AgreementTemplate.objects.filter(is_active=True).order_by("-version").first()
+        docusign_tid = (template.docusign_template_id if template else "") or ""
+        if not docusign_tid.strip() and not allow_cosign_stub():
+            return Response(
+                {
+                    "detail": "An active DocuSign template_id is required for live co-sign.",
+                    "code": "template_required",
+                },
+                status=400,
+            )
         return_url = f"{settings.FRONTEND_BASE_URL.rstrip('/')}/cosign/complete"
+        # AUDIT-011: refuse overwrite when a prior envelope is already completed.
+        if cosigner.docusign_envelope_id and not allow_cosign_stub():
+            try:
+                prior = docusign.retrieve_envelope(cosigner.docusign_envelope_id)
+            except Exception as exc:  # noqa: BLE001
+                return Response({"detail": f"DocuSign verify failed: {exc}"}, status=502)
+            prior_status = str(prior.get("status") or "").strip().lower()
+            if prior_status in ("completed", "signed"):
+                return Response(
+                    {"detail": "Envelope already completed.", "code": "already_signed"},
+                    status=400,
+                )
+            if prior_status not in ("voided", "declined", "deleted"):
+                return Response(
+                    {
+                        "detail": "Signing already started for this party.",
+                        "code": "envelope_exists",
+                        "envelope_id": cosigner.docusign_envelope_id,
+                    },
+                    status=409,
+                )
         try:
             envelope = docusign.create_envelope(
-                template_id=None,
+                template_id=docusign_tid or None,
                 signer_email=request.user.email,
                 signer_name=request.user.full_name or request.user.email,
                 document_name=f"Co-sign {cosigner.invoice.code}",
@@ -291,52 +349,109 @@ class DocuSignWebhookView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
+        from django.db import IntegrityError, transaction
+
+        from cosign.models import DocuSignWebhookDelivery
+
         body = request.body
         headers = {k: v for k, v in request.headers.items()}
         if not docusign.verify_webhook_signature(headers, body):
             return Response({"detail": "Invalid signature."}, status=401)
-        event = docusign.parse_webhook(headers, body)
-        cosigner = CoSigner.objects.filter(docusign_envelope_id=event.envelope_id).first()
-        if cosigner:
-            if event.status == "signed":
-                cosigner.status = CoSigner.Status.SIGNED
-                cosigner.signed_at = timezone.now()
-            elif event.status == "rejected":
-                cosigner.status = CoSigner.Status.REJECTED
-            cosigner.save()
-            if cosigner.invite_id:
-                cosigner.invite.status = (
-                    CosignInvite.Status.ACCEPTED
-                    if event.status == "signed"
-                    else CosignInvite.Status.PENDING
+        try:
+            event = docusign.parse_webhook(headers, body)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=400)
+        if not event.envelope_id:
+            return Response({"detail": "envelopeId is required."}, status=400)
+
+        try:
+            with transaction.atomic():
+                DocuSignWebhookDelivery.objects.create(
+                    event_id=(event.event_id or f"{event.envelope_id}:{event.status}")[:128],
+                    envelope_id=event.envelope_id[:128],
                 )
-                cosigner.invite.save(update_fields=["status", "updated_at"])
-            merchant_user = cosigner.invoice.merchant.user
-            emit(
-                event_type="cosign.status.changed",
-                user=merchant_user,
-                role_scope="merchant",
-                notification={
-                    "category": "invoiceUpdates",
-                    "kind": "send" if event.status == "signed" else "alert",
-                    "title": f"Co-sign {event.status} · {cosigner.invoice.code}",
-                    "body": f"{cosigner.party_name} {event.status} the agreement.",
-                    "urgent": event.status == "rejected",
-                    "href": f"/merchant/invoices/{cosigner.invoice_id}",
-                },
-                invalidate=[
-                    key("merchantInvoice", str(cosigner.invoice_id)),
-                    key("merchantInvoices"),
-                    key("cosignRequests"),
-                    key("notifications"),
-                ],
-                room=invoice_room(cosigner.invoice_id),
-                email="cosign",
-                idempotency_key=f"email:cosign.status.changed:{cosigner.id}:{event.status}",
-                email_context={
-                    "invoice_code": cosigner.invoice.code,
-                    "inviter_name": cosigner.party_name,
-                    "status": event.status,
-                },
-            )
+                cosigner = (
+                    CoSigner.objects.select_for_update(of=("self",))
+                    .select_related("invite", "invoice", "invoice__merchant")
+                    .filter(docusign_envelope_id=event.envelope_id)
+                    .exclude(docusign_envelope_id="")
+                    .first()
+                )
+                if not cosigner:
+                    return Response({"ok": True})
+                # Terminal guard: do not flip SIGNED/REJECTED on retries.
+                if cosigner.status in (CoSigner.Status.SIGNED, CoSigner.Status.REJECTED):
+                    return Response({"ok": True, "duplicate": True})
+                if event.status == "signed":
+                    # AUDIT-011: invitee slot must be linked to a non-owner party_user.
+                    if cosigner.invite_id and (
+                        not cosigner.party_user_id
+                        or cosigner.party_user_id == cosigner.invoice.merchant.user_id
+                    ):
+                        return Response(
+                            {"ok": False, "detail": "signer not linked"},
+                            status=409,
+                        )
+                    if (
+                        cosigner.invite_id
+                        and cosigner.invite.expires_at
+                        and cosigner.invite.expires_at < timezone.now()
+                    ):
+                        return Response({"ok": False, "detail": "invite expired"}, status=409)
+                    # AUDIT-011: verify envelope at DocuSign before marking SIGNED.
+                    try:
+                        verified = docusign.retrieve_envelope(event.envelope_id)
+                    except Exception as exc:  # noqa: BLE001
+                        return Response(
+                            {"detail": f"DocuSign verify failed: {exc}"},
+                            status=502,
+                        )
+                    v_status = str(verified.get("status") or "").strip().lower()
+                    if v_status not in ("completed", "signed"):
+                        return Response({"ok": True, "detail": "not_completed_on_verify"})
+                    cosigner.status = CoSigner.Status.SIGNED
+                    cosigner.signed_at = timezone.now()
+                elif event.status == "rejected":
+                    cosigner.status = CoSigner.Status.REJECTED
+                else:
+                    return Response({"ok": True})
+                cosigner.save(update_fields=["status", "signed_at", "updated_at"])
+                if cosigner.invite_id:
+                    cosigner.invite.status = (
+                        CosignInvite.Status.ACCEPTED
+                        if event.status == "signed"
+                        else CosignInvite.Status.PENDING
+                    )
+                    cosigner.invite.save(update_fields=["status", "updated_at"])
+        except IntegrityError:
+            return Response({"ok": True, "duplicate": True})
+
+        merchant_user = cosigner.invoice.merchant.user
+        emit(
+            event_type="cosign.status.changed",
+            user=merchant_user,
+            role_scope="merchant",
+            notification={
+                "category": "invoiceUpdates",
+                "kind": "send" if event.status == "signed" else "alert",
+                "title": f"Co-sign {event.status} · {cosigner.invoice.code}",
+                "body": f"{cosigner.party_name} {event.status} the agreement.",
+                "urgent": event.status == "rejected",
+                "href": f"/merchant/invoices/{cosigner.invoice_id}",
+            },
+            invalidate=[
+                key("merchantInvoice", str(cosigner.invoice_id)),
+                key("merchantInvoices"),
+                key("cosignRequests"),
+                key("notifications"),
+            ],
+            room=invoice_room(cosigner.invoice_id),
+            email="cosign",
+            idempotency_key=f"email:cosign.status.changed:{cosigner.id}:{event.status}",
+            email_context={
+                "invoice_code": cosigner.invoice.code,
+                "inviter_name": cosigner.party_name,
+                "status": event.status,
+            },
+        )
         return Response({"ok": True})

@@ -18,6 +18,7 @@ def existing_intent_response(
     *,
     user_id,
     amount_cents: int,
+    kind: str | None = None,
     check_payload: bool = True,
 ) -> Response | None:
     """Return 200 with existing row, 409 on payload mismatch, or None if absent."""
@@ -25,7 +26,9 @@ def existing_intent_response(
     if not existing:
         return None
     if check_payload and (
-        existing.user_id != user_id or int(existing.amount_cents) != int(amount_cents)
+        existing.user_id != user_id
+        or int(existing.amount_cents) != int(amount_cents)
+        or (kind is not None and existing.kind != kind)
     ):
         return Response(
             {"detail": "Idempotency key reused with a different payload."},
@@ -47,6 +50,17 @@ def create_payment_intent(**kwargs) -> tuple[PaymentIntent, bool]:
         if not key:
             raise
         existing = PaymentIntent.objects.filter(idempotency_key=key).first()
-        if existing:
-            return existing, True
-        raise
+        if not existing:
+            raise
+        # AUDIT-021: IntegrityError loser must re-validate payload.
+        from rest_framework.exceptions import ValidationError
+
+        user = kwargs.get("user")
+        user_id = getattr(user, "id", None) if user is not None else kwargs.get("user_id")
+        if user_id is not None and existing.user_id != user_id:
+            raise ValidationError({"detail": "Idempotency key reused with a different payload."})
+        if int(existing.amount_cents) != int(kwargs.get("amount_cents") or -1):
+            raise ValidationError({"detail": "Idempotency key reused with a different payload."})
+        if kwargs.get("kind") is not None and existing.kind != kwargs.get("kind"):
+            raise ValidationError({"detail": "Idempotency key reused with a different payload."})
+        return existing, True

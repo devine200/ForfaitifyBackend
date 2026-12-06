@@ -19,6 +19,10 @@ from notifications.formatting import format_ngn
 logger = logging.getLogger("forfaitify.email")
 
 
+class RetryableEmailError(Exception):
+    """Transient provider failure — safe for Celery autoretry (AUDIT-020)."""
+
+
 BUCKET_TEMPLATES = {
     "money": "email/money/generic.html",
     "cosign": "email/cosign/generic.html",
@@ -222,9 +226,11 @@ def send_via_zoho_cpaas(
             detail or message,
             payload,
         )
-        raise RuntimeError(
-            f"Zoho CPaaS email failed ({response.status_code}): {detail or message}"
-        )
+        err_msg = f"Zoho CPaaS email failed ({response.status_code}): {detail or message}"
+        # AUDIT-020: 5xx/429 are transient — Celery autoretries RetryableEmailError.
+        if response.status_code >= 500 or response.status_code == 429:
+            raise RetryableEmailError(err_msg)
+        raise RuntimeError(err_msg)
     request_id = _zoho_request_id(payload)
     logger.info("Zoho CPaaS email sent to=%s zoho_request_id=%s", to_email, request_id or "-")
     return request_id

@@ -20,3 +20,9 @@ services:
     volumes:
       - .:/app
       - media_data:/app/media
+
+  beat:
+    volumes:
+      - .:/app
+      - media_data:/app/media
+      - beat_schedule:/var/lib/celery

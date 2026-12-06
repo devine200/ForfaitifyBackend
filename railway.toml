@@ -1,0 +1,26 @@
+# AUDIT-015: multi-process deploy — web + worker + beat must share REDIS_URL + DATABASE_URL.
+# Create three Railway services from this repo with the commands below.
+# Full required vars + audit caveat: docs/ENVIRONMENT.md
+# Audit scope is prod-first; test/stub-only gaps are accepted non-goals.
+#
+# AUDIT-029: create exactly ONE Beat service. Do not duplicate Beat.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+# Default service = API. Override startCommand on worker/beat services.
+startCommand = "uvicorn ForfaitifyApiCore.asgi:application --host 0.0.0.0 --port $PORT"
+healthcheckPath = "/health/background"
+restartPolicyType = "ON_FAILURE"
+
+# Worker service startCommand:
+#   celery -A ForfaitifyApiCore worker -l info --concurrency=2
+# Beat service startCommand (ONE replica only):
+#   celery -A ForfaitifyApiCore beat -l info --schedule /var/lib/celery/celerybeat-schedule
+# Required shared variables: DATABASE_URL, REDIS_URL, FORFAITIFY_MODE=prod,
+# DJANGO_SECRET_KEY, PAYMENT_PROCESSOR=flutterwave, AUTH_STUB_MODE=False,
+# DIDIT_MODE=live, DOCUSIGN_WEBHOOK_SECRET, PAYMENT_WEBHOOK_SECRET or FLUTTERWAVE_WEBHOOK_HASH,
+# PLATFORM_LEDGER_USER_ID
+# See docs/ENVIRONMENT.md for the full matrix and bootstrap (platform_ledger create).

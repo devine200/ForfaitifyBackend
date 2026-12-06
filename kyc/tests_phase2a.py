@@ -37,6 +37,7 @@ class KycDualGateTests(TestCase):
             full_name="Admin",
             is_admin=True,
             is_staff=True,
+            is_superuser=True,
             is_active=True,
         )
         self.kyc = KycRecord.objects.create(

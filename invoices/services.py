@@ -23,10 +23,13 @@ from kyc.models import KycRecord, ReviewStatus, VerificationKind
 from notifications.emit import emit, invoice_room
 from notifications.formatting import format_usd
 from notifications.keys import key
+from pools.links import investor_pool_href
 from pools.models import Pool, PoolLoanTier, PoolPosition
 
 
 def _pool_available_liquidity_cents(pool) -> int:
+    from pools.models import PoolWithdrawalRequest
+
     principal = (
         PoolPosition.objects.filter(pool=pool).aggregate(s=Sum("principal_cents"))["s"] or 0
     )
@@ -36,17 +39,48 @@ def _pool_available_liquidity_cents(pool) -> int:
         .aggregate(s=Sum("funded_amount_cents"))["s"]
         or 0
     )
-    return max(0, principal - deployed)
+    reserved = (
+        PoolWithdrawalRequest.objects.filter(
+            pool=pool,
+            status__in=[
+                PoolWithdrawalRequest.Status.PENDING,
+                PoolWithdrawalRequest.Status.ACCEPTED,
+            ],
+        ).aggregate(s=Sum("amount_cents"))["s"]
+        or 0
+    )
+    return max(0, int(principal) - int(deployed) - int(reserved))
+
+
+def _assert_fundable(invoice: Invoice) -> None:
+    """AUDIT-018: insurance verified + optional funding window before any fund path."""
+    if invoice.insurance_status != Invoice.InsuranceStatus.VERIFIED:
+        raise ValidationError(
+            {
+                "detail": "Invoice insurance must be verified before funding.",
+                "code": "insurance_required",
+            }
+        )
+    if invoice.funding_closes_at and timezone.now() > invoice.funding_closes_at:
+        raise ValidationError(
+            {
+                "detail": "Funding window has closed for this invoice.",
+                "code": "funding_window_closed",
+            }
+        )
 
 
 def _assert_merchant_pool_exposure(pool, merchant, additional_loan_cents: int, *, exclude_invoice_id=None) -> None:
     """AUDIT-031: sum of this merchant's active loans in the pool must stay ≤ exposure% of principal."""
+    # Manual (owner-funded) pools hold no capital, so a share-of-principal limit has no meaning.
+    if not pool.auto_funding:
+        return
     principal = (
         PoolPosition.objects.filter(pool=pool).aggregate(s=Sum("principal_cents"))["s"] or 0
     )
     if principal <= 0:
         raise ValidationError(
-            {"detail": "Pool has no principal.", "code": "exposure_limit"}
+            {"detail": "This pool has no money yet. Choose another pool.", "code": "exposure_limit"}
         )
     limit = Decimal(pool.exposure_limit_percent)
     cap = (Decimal(principal) * limit / Decimal("100")).quantize(
@@ -64,7 +98,7 @@ def _assert_merchant_pool_exposure(pool, merchant, additional_loan_cents: int, *
     if Decimal(projected) > cap:
         raise ValidationError(
             {
-                "detail": "Merchant exposure would exceed the pool exposure limit.",
+                "detail": f"This pool lets one merchant borrow up to {limit}% of its money. Ask for a smaller amount or choose another pool.",
                 "code": "exposure_limit",
                 "exposure_limit_percent": str(limit),
                 "cap_cents": int(cap),
@@ -128,6 +162,30 @@ def user_can_access_invoice_merchant(user, invoice: Invoice) -> bool:
     return False
 
 
+def user_can_access_invoice_investor(user, invoice: Invoice) -> bool:
+    """Investor may see own manual-pool invoices or auto-pool member invoices."""
+    if invoice.inactive:
+        return False
+    investor = getattr(user, "investor_profile", None)
+    if investor is None or invoice.pool_id is None:
+        return False
+    pool = invoice.pool
+    if not pool.auto_funding and pool.owner_investor_id == investor.id:
+        return True
+    if pool.auto_funding and pool.positions.filter(investor=investor).exists():
+        return True
+    return False
+
+
+def user_can_subscribe_invoice(user, invoice: Invoice) -> bool:
+    """Admin, merchant/cosigner, or visible investor may join an invoice live room."""
+    if getattr(user, "is_admin", False):
+        return True
+    return user_can_access_invoice_merchant(user, invoice) or user_can_access_invoice_investor(
+        user, invoice
+    )
+
+
 def user_can_repay_invoice(user, invoice: Invoice) -> bool:
     """Owner or signed co-signer may start repayment checkout."""
     merchant = getattr(user, "merchant_profile", None)
@@ -177,16 +235,39 @@ def _is_owner_cosigner(cosigner: CoSigner, invoice: Invoice) -> bool:
     return bool(cosigner.party_user_id and cosigner.party_user_id == invoice.merchant.user_id)
 
 
+def _invitee_signed_before_expiry(cosigner) -> bool:
+    """AUDIT-011: invitee must have a truthy expires_at and signed before it."""
+    invite = getattr(cosigner, "invite", None)
+    if invite is None:
+        return False
+    expires_at = getattr(invite, "expires_at", None)
+    if expires_at is None:
+        return False
+    signed_at = getattr(cosigner, "signed_at", None) or timezone.now()
+    return signed_at <= expires_at
+
+
 def signatures_complete(invoice: Invoice) -> bool:
-    """Owner + at least one invited cosigner must all be signed."""
-    cosigners = list(invoice.cosigners.all())
+    """AUDIT-011: owner + distinct linked invitee party_user must all be signed."""
+    cosigners = list(invoice.cosigners.select_related("party_user", "invite").all())
     if len(cosigners) < 2:
         return False
-    has_owner = any(_is_owner_cosigner(c, invoice) for c in cosigners)
-    has_invitee = any(not _is_owner_cosigner(c, invoice) for c in cosigners)
-    if not (has_owner and has_invitee):
+    if not all(c.status == CoSigner.Status.SIGNED for c in cosigners):
         return False
-    return all(c.status == CoSigner.Status.SIGNED for c in cosigners)
+    owners = [
+        c for c in cosigners
+        if c.party_user_id and c.party_user_id == invoice.merchant.user_id
+    ]
+    merchant_email = (invoice.merchant.user.email or "").lower()
+    others = [
+        c for c in cosigners
+        if c.party_user_id
+        and c.party_user_id != invoice.merchant.user_id
+        and c.invite_id
+        and (getattr(c.invite, "invitee_email", "") or "").lower() != merchant_email
+        and _invitee_signed_before_expiry(c)
+    ]
+    return len(owners) >= 1 and len(others) >= 1
 
 
 def ensure_signatures_complete(invoice: Invoice) -> None:
@@ -310,7 +391,7 @@ def apply_invoice_to_pool(invoice: Invoice, pool: Pool, tier: PoolLoanTier, *, a
                 "code": "amount_out_of_range",
             }
         )
-    tier_interest = round((amount * tier.interest_bps) / 10_000)
+    tier_interest = (amount * tier.interest_bps) // 10_000
     cushion = unfunded_cushion_cents(face, amount)
     if tier_interest > 0 and cushion <= 0:
         raise ValidationError(
@@ -345,6 +426,13 @@ def apply_invoice_to_pool(invoice: Invoice, pool: Pool, tier: PoolLoanTier, *, a
             "body": "Your financing request is pending admin review.",
             "href": f"/merchant/invoices/{invoice.id}",
         },
+        admin_notification={
+            "category": "operations",
+            "kind": "warn",
+            "title": f"Invoice {invoice.code} needs review",
+            "body": f"{invoice.merchant.user.email} applied to {pool.name}. Check the documents, verify insurance, then approve or reject.",
+            "href": f"/admin/invoices/{invoice.id}",
+        },
         invalidate=_merchant_invoice_keys(invoice) + [key("pools"), key("pool", str(pool.id))],
         room=invoice_room(invoice.id),
         email=False,
@@ -359,6 +447,14 @@ def review_invoice(invoice: Invoice, decision: str, *, reason: str = "") -> Invo
     if decision == "approve":
         ensure_signatures_complete(invoice)
         ensure_parties_verified(invoice)
+        # Insurance is frozen after approval, so it must be verified first.
+        if invoice.insurance_status != Invoice.InsuranceStatus.VERIFIED:
+            raise ValidationError(
+                {
+                    "detail": "Verify the invoice insurance before approving.",
+                    "code": "insurance_required",
+                }
+            )
         if not invoice.documents.exists():
             raise ValidationError({"detail": "Supporting documents are required.", "code": "documents_missing"})
         if not invoice.pool_id or not invoice.risk_tier_id:
@@ -368,6 +464,9 @@ def review_invoice(invoice: Invoice, decision: str, *, reason: str = "") -> Invo
         invoice.finance_step = Invoice.FinanceStep.FUNDING
         invoice.inactive = False
         invoice.rejection_reason = ""
+        # Default funding window so closes_at is not seed-only (null still means open).
+        if not invoice.funding_closes_at:
+            invoice.funding_closes_at = timezone.now() + timedelta(days=14)
     elif decision == "reject":
         if not (reason or "").strip():
             raise ValidationError({"detail": "A rejection reason is required.", "code": "reason_required"})
@@ -393,7 +492,7 @@ def review_invoice(invoice: Invoice, decision: str, *, reason: str = "") -> Invo
             "kind": "send" if approved else "alert",
             "title": f"Invoice {invoice.code} was {'approved' if approved else 'rejected'}",
             "body": (
-                "Your receivable is moving into funding."
+                "Your invoice is moving into funding."
                 if approved
                 else (invoice.rejection_reason or "Review the rejection and update your submission if needed.")
             ),
@@ -411,6 +510,10 @@ def review_invoice(invoice: Invoice, decision: str, *, reason: str = "") -> Invo
 def set_insurance(invoice: Invoice, status: str) -> Invoice:
     if status not in Invoice.InsuranceStatus.values:
         raise ValidationError("Invalid insurance status.")
+    invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
+    # AUDIT-013: freeze insurance once financing leaves created.
+    if invoice.finance_step != Invoice.FinanceStep.CREATED and status != invoice.insurance_status:
+        raise ValidationError("Insurance cannot change after financing has progressed.")
     invoice.insurance_status = status
     invoice.save(update_fields=["insurance_status", "updated_at"])
     return invoice
@@ -448,7 +551,38 @@ def _mark_invoice_funded(invoice: Invoice, pool: Pool, *, funded_by_investor=Non
         pool=pool,
         idempotency_key=fund_key,
     )
+    _snapshot_funding_shares(invoice, pool, funded_by_investor=funded_by_investor)
     return invoice
+
+
+def _snapshot_funding_shares(invoice: Invoice, pool: Pool, *, funded_by_investor=None) -> None:
+    """AUDIT-010: freeze investor shares at fund time for repayment distribution."""
+    from invoices.models import InvoiceFundingShare
+
+    if InvoiceFundingShare.objects.filter(invoice=invoice).exists():
+        return
+    if funded_by_investor is not None:
+        InvoiceFundingShare.objects.create(
+            invoice=invoice,
+            investor=funded_by_investor,
+            principal_cents=int(invoice.funded_amount_cents or 0),
+            share_bps=10_000,
+        )
+        return
+    positions = list(
+        PoolPosition.objects.filter(pool=pool, principal_cents__gt=0).select_related("investor")
+    )
+    total = sum(p.principal_cents for p in positions)
+    if total <= 0:
+        return
+    for position in positions:
+        bps = (position.principal_cents * 10_000) // total
+        InvoiceFundingShare.objects.create(
+            invoice=invoice,
+            investor=position.investor,
+            principal_cents=position.principal_cents,
+            share_bps=bps,
+        )
 
 
 def _emit_invoice_funded(invoice: Invoice, pool: Pool, *, investor_users: list) -> None:
@@ -463,7 +597,7 @@ def _emit_invoice_funded(invoice: Invoice, pool: Pool, *, investor_users: list) 
             "kind": "send",
             "title": f"Invoice {invoice.code} was financed",
             "body": (
-                f"Your receivable was matched to a pool and "
+                f"Your invoice was matched to a pool and "
                 f"{format_usd(invoice.funded_amount_cents)} is ready in your balance."
             ),
             "href": f"/merchant/invoices/{invoice.id}",
@@ -496,9 +630,7 @@ def _emit_invoice_funded(invoice: Invoice, pool: Pool, *, investor_users: list) 
                 "kind": "send",
                 "title": f"Invoice {invoice.code} financed",
                 "body": f"{format_usd(invoice.funded_amount_cents)} was funded for {invoice.code}.",
-                "href": f"/investor/custom-pools/{pool.id}"
-                if not pool.auto_funding
-                else f"/investor/centralized-pools/{pool.id}",
+                "href": investor_pool_href(pool),
             },
             invalidate=[
                 key("investorDashboard"),
@@ -524,6 +656,7 @@ def fund_invoice(invoice: Invoice, pool=None) -> Invoice:
     invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
     if invoice.review_status != Invoice.ReviewStatus.APPROVED:
         raise ValidationError("Invoice must be approved before funding.")
+    _assert_fundable(invoice)
     ensure_signatures_complete(invoice)
     ensure_parties_verified(invoice)
     if (invoice.funded_amount_cents or 0) > 0:
@@ -569,6 +702,7 @@ def fund_invoice_direct(invoice: Invoice, investor) -> Invoice:
     invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
     if invoice.review_status != Invoice.ReviewStatus.APPROVED:
         raise ValidationError("Invoice must be approved before funding.")
+    _assert_fundable(invoice)
     ensure_signatures_complete(invoice)
     ensure_parties_verified(invoice)
     if (invoice.funded_amount_cents or 0) > 0:
@@ -686,7 +820,11 @@ def withdraw_funding(invoice: Invoice, payout_method) -> Invoice:
     if unrestricted < fee_cents:
         raise ValidationError(
             {
-                "detail": "Insufficient available balance to cover the withdrawal fee.",
+                "detail": (
+                    f"To withdraw this loan you need {format_usd(fee_cents)} in your balance for the withdrawal fee. "
+                    "Add money to your balance, then try again."
+                ),
+                "code": "withdrawal_fee_balance",
                 "withdrawal_fee_cents": fee_cents,
                 "required_fee_cents": fee_cents,
                 "available_cents": unrestricted,
@@ -735,6 +873,10 @@ def withdraw_funding(invoice: Invoice, payout_method) -> Invoice:
             "pool_id": str(invoice.pool_id) if invoice.pool_id else None,
             "withdrawal_fee_cents": fee_cents,
             "total_debit_cents": total_debit,
+            "payout_snapshot": {
+                "account_ref": payout_method.account_ref,
+                "payout_method_id": str(payout_method.id),
+            },
         },
     )
     if existed and intent.status in (
@@ -783,6 +925,13 @@ def withdraw_funding(invoice: Invoice, payout_method) -> Invoice:
             "body": f"{format_usd(payout_amount)} is pending admin approval before transfer.",
             "href": f"/merchant/invoices/{invoice.id}",
         },
+        admin_notification={
+            "category": "operations",
+            "kind": "warn",
+            "title": f"Payout for {invoice.code} needs approval",
+            "body": f"{format_usd(payout_amount)} is waiting for your decision.",
+            "href": "/admin/balance",
+        },
         invalidate=_merchant_invoice_keys(invoice)
         + [key("balance"), key("balanceTx"), key("adminLedger")],
         room=invoice_room(invoice.id),
@@ -798,7 +947,14 @@ def withdraw_funding(invoice: Invoice, payout_method) -> Invoice:
 
 @transaction.atomic
 def mark_invoice_payout_settled(invoice: Invoice) -> Invoice:
+    """AUDIT-014: only transition from pending payout + funded; never overwrite repaid."""
     invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
+    if invoice.finance_step == Invoice.FinanceStep.FINANCE_REPAID:
+        return invoice
+    if invoice.payout_status != Invoice.PayoutStatus.PENDING:
+        return invoice
+    if invoice.finance_step != Invoice.FinanceStep.FINANCE_FUNDED:
+        return invoice
     invoice.payout_status = Invoice.PayoutStatus.SETTLED
     invoice.finance_step = Invoice.FinanceStep.FUNDING_WITHDRAWN
     invoice.repayment_state = Invoice.RepaymentState.CURRENT
@@ -855,6 +1011,14 @@ def mark_invoice_payout_failed(invoice: Invoice) -> Invoice:
                 "urgent": True,
                 "href": f"/merchant/invoices/{invoice.id}",
             },
+            admin_notification={
+                "category": "operations",
+                "kind": "alert",
+                "title": f"Payout for {invoice.code} failed",
+                "body": "The transfer failed and the held funds were returned to the merchant.",
+                "urgent": True,
+                "href": f"/admin/invoices/{invoice.id}",
+            },
             invalidate=_merchant_invoice_keys(invoice) + [key("balance"), key("balanceTx")],
             room=invoice_room(invoice.id),
             email=False,
@@ -865,6 +1029,35 @@ def mark_invoice_payout_failed(invoice: Invoice) -> Invoice:
 def _principal_already_repaid_cents(invoice: Invoice) -> int:
     # AUDIT-013: principal recovered lives on the invoice, not gross REPAYMENT sums.
     return min(int(invoice.principal_repaid_cents or 0), int(invoice.funded_amount_cents or 0))
+
+
+def _burn_pool_principal_share(
+    *,
+    pool,
+    investor,
+    principal_share: int,
+) -> None:
+    """AUDIT-001: remove repaid principal from pool claims so it cannot be re-lent."""
+    if principal_share <= 0 or pool is None or investor is None:
+        return
+    pos = (
+        PoolPosition.objects.select_for_update()
+        .filter(pool=pool, investor=investor)
+        .first()
+    )
+    if pos is None:
+        raise ValidationError("Pool principal position missing for repayment share.")
+    if pos.principal_cents < principal_share:
+        raise ValidationError("Pool principal lower than repayment share.")
+    pos.principal_cents -= principal_share
+    pos.save(update_fields=["principal_cents", "updated_at"])
+
+
+def _should_burn_pool_principal(invoice: Invoice) -> bool:
+    """Auto-pool funds consume pool principal; owner direct-fund does not."""
+    if not invoice.pool_id or invoice.funded_by_investor_id:
+        return False
+    return bool(getattr(invoice.pool, "auto_funding", False))
 
 
 def _distribute_repayment_to_pool(
@@ -881,6 +1074,51 @@ def _distribute_repayment_to_pool(
     if investor_amount <= 0:
         return
 
+    from invoices.models import InvoiceFundingShare
+
+    burn_principal = _should_burn_pool_principal(invoice)
+    pool = None
+    if invoice.pool_id:
+        pool = Pool.objects.select_for_update().get(pk=invoice.pool_id)
+
+    # Prefer fund-time snapshots (AUDIT-010); fall back for legacy invoices.
+    shares = list(
+        InvoiceFundingShare.objects.select_for_update()
+        .filter(invoice=invoice)
+        .select_related("investor__user")
+        .order_by("id")
+    )
+    if shares:
+        total = sum(s.principal_cents for s in shares)
+        if total <= 0:
+            return
+        remaining = investor_amount
+        principal_left = int(principal_cents)
+        for idx, snap in enumerate(shares):
+            if idx == len(shares) - 1:
+                share = remaining
+                prin = principal_left
+            else:
+                share = (investor_amount * snap.principal_cents) // total
+                remaining -= share
+                prin = (int(principal_cents) * snap.principal_cents) // total
+                principal_left -= prin
+            if share > 0:
+                credit_available(
+                    snap.investor.user,
+                    share,
+                    tx_type=BalanceTransaction.Type.RETURN,
+                    destination_label=f"Repayment return · {invoice.code}",
+                    invoice=invoice,
+                    pool=invoice.pool,
+                    idempotency_key=f"repay-return-{ledger_key}-share-{snap.id}",
+                )
+            if burn_principal and prin > 0:
+                _burn_pool_principal_share(
+                    pool=pool, investor=snap.investor, principal_share=prin
+                )
+        return
+
     # Manual direct fund: return 100% of investor share to the funding owner.
     if invoice.funded_by_investor_id:
         funder = invoice.funded_by_investor
@@ -895,7 +1133,7 @@ def _distribute_repayment_to_pool(
         )
         return
 
-    if not invoice.pool_id:
+    if not invoice.pool_id or pool is None:
         return
     positions = list(
         PoolPosition.objects.select_for_update()
@@ -906,23 +1144,30 @@ def _distribute_repayment_to_pool(
     if total <= 0 or not positions:
         return
     remaining = investor_amount
+    principal_left = int(principal_cents)
     for idx, position in enumerate(positions):
         if idx == len(positions) - 1:
             share = remaining
+            prin = principal_left
         else:
             share = (investor_amount * position.principal_cents) // total
             remaining -= share
-        if share <= 0:
-            continue
-        credit_available(
-            position.investor.user,
-            share,
-            tx_type=BalanceTransaction.Type.RETURN,
-            destination_label=f"Repayment return · {invoice.code}",
-            invoice=invoice,
-            pool=invoice.pool,
-            idempotency_key=f"repay-return-{ledger_key}-{position.id}",
-        )
+            prin = (int(principal_cents) * position.principal_cents) // total
+            principal_left -= prin
+        if share > 0:
+            credit_available(
+                position.investor.user,
+                share,
+                tx_type=BalanceTransaction.Type.RETURN,
+                destination_label=f"Repayment return · {invoice.code}",
+                invoice=invoice,
+                pool=invoice.pool,
+                idempotency_key=f"repay-return-{ledger_key}-{position.id}",
+            )
+        if burn_principal and prin > 0:
+            _burn_pool_principal_share(
+                pool=pool, investor=position.investor, principal_share=prin
+            )
 
 
 def _debit_repayment_from_wallet(
@@ -942,30 +1187,30 @@ def _debit_repayment_from_wallet(
         if existing:
             return existing, False
 
-    balance = Balance.objects.select_for_update().get(pk=get_or_create_balance(user).pk)
-    if balance.available_cents < amount_cents:
-        raise ValidationError("Insufficient available balance.")
-    balance.available_cents -= amount_cents
-    balance.save(update_fields=["available_cents", "updated_at"])
+    # AUDIT-007 residual: nested savepoint so IntegrityError does not poison outer txn.
     try:
-        tx = BalanceTransaction.objects.create(
-            balance=balance,
-            type=BalanceTransaction.Type.REPAYMENT,
-            status=BalanceTransaction.Status.SUCCESSFUL,
-            amount_cents=amount_cents,
-            destination_label=f"Repayment {invoice.code}",
-            invoice=invoice,
-            pool=invoice.pool,
-            payment_intent=payment_intent,
-            idempotency_key=idempotency_key,
-        )
-        return tx, True
+        with transaction.atomic():
+            balance = Balance.objects.select_for_update().get(pk=get_or_create_balance(user).pk)
+            if balance.available_cents < amount_cents:
+                raise ValidationError("Insufficient available balance.")
+            balance.available_cents -= amount_cents
+            balance.save(update_fields=["available_cents", "updated_at"])
+            tx = BalanceTransaction.objects.create(
+                balance=balance,
+                type=BalanceTransaction.Type.REPAYMENT,
+                status=BalanceTransaction.Status.SUCCESSFUL,
+                amount_cents=amount_cents,
+                destination_label=f"Repayment {invoice.code}",
+                invoice=invoice,
+                pool=invoice.pool,
+                payment_intent=payment_intent,
+                idempotency_key=idempotency_key,
+            )
+            return tx, True
     except IntegrityError:
         if idempotency_key:
             existing = BalanceTransaction.objects.filter(idempotency_key=idempotency_key).first()
             if existing:
-                balance.available_cents += amount_cents
-                balance.save(update_fields=["available_cents", "updated_at"])
                 return existing, False
         raise
 
@@ -1053,8 +1298,8 @@ def repay_invoice(
     lateness_share = after_principal - interest_share
 
     platform_fee = min(interest_share, bps_of(interest_share, fees.platform_fee_bps))
-    # Monthly lateness already accrued onto outstanding — do not skim again at repay.
-    lateness_fee = 0
+    # AUDIT-024: lateness portion of this repayment is platform cash (already accrued onto outstanding).
+    lateness_fee = lateness_share
     interest_to_investors = interest_share - platform_fee
 
     if from_wallet:
@@ -1084,27 +1329,54 @@ def repay_invoice(
         if not created:
             return invoice
 
-    if platform_fee:
+    def _platform_credit(amount: int, *, fee_key: str, label: str) -> None:
+        from django.conf import settings
+        from django.contrib.auth import get_user_model
+
+        # AUDIT-024: cash skims land on platform ledger (required in prod via settings).
+        pid = getattr(settings, "PLATFORM_LEDGER_USER_ID", "") or ""
+        if pid:
+            platform_user = get_user_model().objects.filter(pk=pid).first()
+            if platform_user is None:
+                raise ValidationError("PLATFORM_LEDGER_USER_ID does not resolve to a user.")
+            credit_available(
+                platform_user,
+                amount,
+                tx_type=BalanceTransaction.Type.FEE,
+                destination_label=label,
+                invoice=invoice,
+                pool=invoice.pool,
+                payment_intent=payment_intent,
+                idempotency_key=fee_key,
+            )
+            return
+        if getattr(settings, "FORFAITIFY_MODE", "") == "prod":
+            raise ValidationError(
+                "PLATFORM_LEDGER_USER_ID is required to collect platform fees."
+            )
+        # Non-prod only: memo trail when platform wallet is not provisioned yet.
         record_fee(
             invoice.merchant.user,
-            platform_fee,
-            destination_label=f"Platform fee · {invoice.code}",
+            amount,
+            destination_label=label,
             invoice=invoice,
             pool=invoice.pool,
             payment_intent=payment_intent,
-            idempotency_key=f"repay-fee-{ledger_key}",
+            idempotency_key=fee_key,
             debit=False,
         )
+
+    if platform_fee:
+        _platform_credit(
+            platform_fee,
+            fee_key=f"repay-fee-{ledger_key}",
+            label=f"Platform fee · {invoice.code}",
+        )
     if lateness_fee:
-        record_fee(
-            invoice.merchant.user,
+        _platform_credit(
             lateness_fee,
-            destination_label=f"Lateness fee · {invoice.code}",
-            invoice=invoice,
-            pool=invoice.pool,
-            payment_intent=payment_intent,
-            idempotency_key=f"repay-late-{ledger_key}",
-            debit=False,
+            fee_key=f"repay-late-{ledger_key}",
+            label=f"Lateness fee · {invoice.code}",
         )
     investor_amount = principal_share + interest_to_investors
     if investor_amount > 0:
@@ -1132,7 +1404,9 @@ def repay_invoice(
         invoice.finance_step = Invoice.FinanceStep.FINANCE_MATURED
         invoice.repayment_state = Invoice.RepaymentState.OVERDUE
     else:
-        invoice.finance_step = Invoice.FinanceStep.FINANCE_MATURED
+        # AUDIT-014: on-time partial stays in withdrawal/repayment current — not matured.
+        if invoice.finance_step != Invoice.FinanceStep.FUNDING_WITHDRAWN:
+            invoice.finance_step = Invoice.FinanceStep.FUNDING_WITHDRAWN
         invoice.repayment_state = Invoice.RepaymentState.CURRENT
     invoice.save()
     emit(
@@ -1211,23 +1485,21 @@ def auto_repay_user_invoices(user) -> list[Invoice]:
 
 @transaction.atomic
 def mark_overdue_invoices() -> int:
+    """AUDIT-014: conditional update so concurrent repay cannot be overwritten to overdue."""
     today = timezone.now().date()
-    updated = 0
-    qs = Invoice.objects.filter(
+    return Invoice.objects.filter(
         payout_status=Invoice.PayoutStatus.SETTLED,
         outstanding_cents__gt=0,
         due_date__lt=today,
     ).exclude(
+        finance_step=Invoice.FinanceStep.FINANCE_REPAID,
+    ).exclude(
         repayment_state__in=[Invoice.RepaymentState.REPAID, Invoice.RepaymentState.OVERDUE]
+    ).update(
+        repayment_state=Invoice.RepaymentState.OVERDUE,
+        finance_step=Invoice.FinanceStep.FINANCE_MATURED,
+        updated_at=timezone.now(),
     )
-    for invoice in qs.iterator():
-        Invoice.objects.filter(pk=invoice.pk).update(
-            repayment_state=Invoice.RepaymentState.OVERDUE,
-            finance_step=Invoice.FinanceStep.FINANCE_MATURED,
-            updated_at=timezone.now(),
-        )
-        updated += 1
-    return updated
 
 
 @transaction.atomic
@@ -1257,8 +1529,19 @@ def accrue_lateness_fees() -> int:
             if fee > 0:
                 ledger_key = f"lateness-accrual-{invoice.id}-{month_index}"
                 if not BalanceTransaction.objects.filter(idempotency_key=ledger_key).exists():
+                    # AUDIT-024: recognize accrual on platform books when configured
+                    # (memo only — cash still lands on repay via lateness_share).
+                    from django.conf import settings as dj_settings
+                    from django.contrib.auth import get_user_model
+
+                    fee_user = invoice.merchant.user
+                    pid = getattr(dj_settings, "PLATFORM_LEDGER_USER_ID", "") or ""
+                    if pid:
+                        platform_user = get_user_model().objects.filter(pk=pid).first()
+                        if platform_user is not None:
+                            fee_user = platform_user
                     record_fee(
-                        invoice.merchant.user,
+                        fee_user,
                         fee,
                         destination_label=f"Lateness accrual · {invoice.code} · month {month_index}",
                         invoice=invoice,
@@ -1294,6 +1577,11 @@ def settle_buyer_payment(invoice: Invoice, amount_cents: int, *, payment_intent=
     invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
     if amount_cents <= 0:
         raise ValidationError("amount_cents must be positive.")
+    # AUDIT-008: second capture must not book full face as merchant profit.
+    if int(invoice.buyer_settled_cents or 0) > 0:
+        raise ValidationError(
+            {"detail": "Buyer already settled; hold capture for refund.", "code": "buyer_already_settled"}
+        )
     face = int(invoice.total_amount_cents or 0)
     if face <= 0:
         raise ValidationError("Invoice face amount is missing.")
@@ -1427,17 +1715,18 @@ def send_repayment_reminders(*, force_invoice_id=None) -> int:
                 role_scope="merchant",
                 notification={
                     "category": "invoiceUpdates",
-                    "kind": "urgent" if overdue else "send",
+                    "kind": "alert" if overdue else "warn",
+                    "urgent": overdue,
                     "title": (
-                        f"Overdue repayment · {invoice.code}"
+                        f"Repayment overdue · {invoice.code}"
                         if overdue
-                        else f"Repayment reminder · {invoice.code}"
+                        else f"Repayment due soon · {invoice.code}"
                     ),
                     "body": (
-                        f"Outstanding {format_usd(invoice.outstanding_cents)}. "
-                        f"Due {invoice.due_date}. "
-                        f"Lateness fee {fees.lateness_fee_bps / 100:.2f}% of outstanding principal "
-                        f"accrues each late month."
+                        f"You still owe {format_usd(invoice.outstanding_cents)}. "
+                        f"The due date {'was' if overdue else 'is'} {invoice.due_date:%d %b %Y}. "
+                        f"A late fee of {fees.lateness_fee_bps / 100:g}% of the unpaid amount "
+                        f"is added for each month the invoice is late."
                     ),
                     "href": f"/merchant/invoices/{invoice.id}",
                 },

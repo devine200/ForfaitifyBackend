@@ -10,7 +10,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from accounts.models import InvestorProfile, MerchantProfile
-from common.permissions import IsAdmin, IsMerchantOrInvestor
+from common.permissions import HasAdminCapability, IsAdmin, IsMerchantOrInvestor
 from kyc.models import DiditWebhookDelivery, KycRecord, ReviewStatus, VerificationKind
 from kyc.workflows import KYB_WORKFLOW_ID as DEFAULT_KYB_WORKFLOW_ID
 from kyc.serializers import (
@@ -259,15 +259,30 @@ class KycSessionView(APIView):
         except RuntimeError as exc:
             return Response({"detail": str(exc)}, status=502)
 
-        update_fields = ["verification_kind", "provider_session_id", "provider_status", "updated_at"]
-        if kyc.verification_kind and kyc.verification_kind != kind:
+        update_fields = [
+            "verification_kind",
+            "provider_session_id",
+            "provider_status",
+            "provider_expires_at",
+            "updated_at",
+        ]
+        # AUDIT-012: new session (or kind change) invalidates prior admin approval.
+        session_changed = bool(kyc.provider_session_id) and kyc.provider_session_id != session.session_id
+        kind_changed = bool(kyc.verification_kind) and kyc.verification_kind != kind
+        if kind_changed or session_changed:
             kyc.admin_status = ReviewStatus.PENDING
             kyc.reviewed_by = None
             kyc.reviewed_at = None
-            update_fields.extend(["admin_status", "reviewed_by", "reviewed_at"])
+            kyc.admin_decision_session_id = ""
+            update_fields.extend(
+                ["admin_status", "reviewed_by", "reviewed_at", "admin_decision_session_id"]
+            )
         kyc.verification_kind = kind
         kyc.provider_session_id = session.session_id
         kyc.provider_status = session.status or ReviewStatus.PROCESSING
+        from datetime import timedelta
+
+        kyc.provider_expires_at = timezone.now() + timedelta(hours=48)
         kyc.save(update_fields=update_fields)
         return Response(
             {
@@ -366,79 +381,121 @@ class DiditWebhookView(APIView):
             payload = json.loads(body.decode() or "{}")
         except json.JSONDecodeError:
             return Response({"detail": "Invalid JSON."}, status=400)
-        # AUDIT-019: event_id required before any KYC mutation.
+        # AUDIT-019 / AUDIT-004: event_id required; delivery + KYC mutate in ONE atomic.
         event_id = str(payload.get("event_id") or "").strip()
         if not event_id:
             return Response({"detail": "event_id is required."}, status=400)
         try:
+            event = didit.parse_webhook(body)
+        except Exception as exc:  # noqa: BLE001
+            return Response({"detail": f"Unusable webhook: {exc}"}, status=400)
+
+        # AUDIT-015 residual: verify-before-apply via Didit retrieve_session when live.
+        verified_status = None
+        verified_liveness = None
+        verified_score = None
+        if event.session_id and not str(event.session_id).startswith("stub-"):
+            synced = None
+            try:
+                synced = didit.sync_provider_fields(event.session_id)
+            except Exception as exc:  # noqa: BLE001 — transport / parse failures
+                logger.warning(
+                    "Didit retrieve_session failed session_id=%s err=%s",
+                    event.session_id,
+                    exc,
+                )
+                synced = None
+            if synced is None and getattr(settings, "DIDIT_MODE", "test") == "live":
+                return Response(
+                    {"detail": "Didit session verify failed."},
+                    status=502,
+                )
+            if synced is not None:
+                verified_status, verified_liveness, verified_score = synced
+
+        try:
             with transaction.atomic():
+                # AUDIT-012: resolve KYC first; only consume event_id after a match.
+                kyc = None
+                if event.session_id:
+                    kyc = (
+                        KycRecord.objects.select_for_update()
+                        .filter(provider_session_id=event.session_id)
+                        .first()
+                    )
+                if kyc is None and event.vendor_data and event.kind in (
+                    VerificationKind.KYC,
+                    VerificationKind.KYB,
+                ):
+                    try:
+                        user_id = uuid.UUID(str(event.vendor_data))
+                    except ValueError:
+                        logger.warning(
+                            "Didit webhook ignored: vendor_data is not a UUID session_id=%s vendor_data=%s status=%s",
+                            event.session_id or "-",
+                            event.vendor_data,
+                            event.review_status,
+                        )
+                        user_id = None
+                    if user_id is not None:
+                        kyc = (
+                            KycRecord.objects.select_for_update()
+                            .filter(
+                                user_id=user_id,
+                                verification_kind=event.kind,
+                            )
+                            .first()
+                        )
+                if kyc is None:
+                    logger.info(
+                        "Didit webhook acknowledged with no matching KYC record session_id=%s vendor_data=%s kind=%s status=%s",
+                        event.session_id or "-",
+                        event.vendor_data or "-",
+                        event.kind or "-",
+                        event.review_status,
+                    )
+                    # Do not insert delivery — allow retry when KYC row appears.
+                    return Response({"ok": True, "detail": "unmatched"})
+                if (
+                    kyc.provider_session_id
+                    and event.session_id
+                    and kyc.provider_session_id != event.session_id
+                ):
+                    logger.warning(
+                        "Didit session mismatch user=%s existing=%s event=%s",
+                        kyc.user_id,
+                        kyc.provider_session_id,
+                        event.session_id,
+                    )
+                    return Response({"ok": True, "detail": "session_mismatch"})
                 DiditWebhookDelivery.objects.create(event_id=event_id[:64])
+                previous_provider_status = kyc.provider_status
+                update_fields = [
+                    "provider_status",
+                    "raw_webhook_payload",
+                    "updated_at",
+                ]
+                # Prefer verified retrieve_session status over untrusted webhook body.
+                kyc.provider_status = verified_status or event.review_status
+                if event.session_id and not kyc.provider_session_id:
+                    kyc.provider_session_id = event.session_id
+                    update_fields.append("provider_session_id")
+                kyc.raw_webhook_payload = event.raw
+                liveness_status = verified_liveness or event.liveness_status
+                if liveness_status:
+                    kyc.liveness_status = liveness_status
+                    update_fields.append("liveness_status")
+                liveness_score = (
+                    verified_score if verified_score is not None else event.liveness_score
+                )
+                if liveness_score is not None:
+                    kyc.liveness_score = liveness_score
+                    update_fields.append("liveness_score")
+                # Never auto-approve admin_status (Didit → then admin, in that order).
+                kyc.save(update_fields=update_fields)
         except IntegrityError:
             return Response({"ok": True, "duplicate": True})
-        event = didit.parse_webhook(body)
-        # AUDIT-020: session id first; vendor_data fallback is kind-scoped only.
-        kyc = None
-        if event.session_id:
-            kyc = KycRecord.objects.filter(provider_session_id=event.session_id).first()
-        if kyc is None and event.vendor_data and event.kind in (
-            VerificationKind.KYC,
-            VerificationKind.KYB,
-        ):
-            try:
-                user_id = uuid.UUID(str(event.vendor_data))
-            except ValueError:
-                logger.warning(
-                    "Didit webhook ignored: vendor_data is not a UUID session_id=%s vendor_data=%s status=%s",
-                    event.session_id or "-",
-                    event.vendor_data,
-                    event.review_status,
-                )
-                user_id = None
-            if user_id is not None:
-                kyc = KycRecord.objects.filter(
-                    user_id=user_id,
-                    verification_kind=event.kind,
-                ).first()
-        if kyc is None:
-            logger.info(
-                "Didit webhook acknowledged with no matching KYC record session_id=%s vendor_data=%s kind=%s status=%s",
-                event.session_id or "-",
-                event.vendor_data or "-",
-                event.kind or "-",
-                event.review_status,
-            )
-            return Response({"ok": True})
-        if (
-            kyc.provider_session_id
-            and event.session_id
-            and kyc.provider_session_id != event.session_id
-        ):
-            logger.warning(
-                "Didit session mismatch user=%s existing=%s event=%s",
-                kyc.user_id,
-                kyc.provider_session_id,
-                event.session_id,
-            )
-            return Response({"ok": True})
-        previous_provider_status = kyc.provider_status
-        update_fields = [
-            "provider_status",
-            "raw_webhook_payload",
-            "updated_at",
-        ]
-        kyc.provider_status = event.review_status
-        if event.session_id and not kyc.provider_session_id:
-            kyc.provider_session_id = event.session_id
-            update_fields.append("provider_session_id")
-        kyc.raw_webhook_payload = event.raw
-        if event.liveness_status:
-            kyc.liveness_status = event.liveness_status
-            update_fields.append("liveness_status")
-        if event.liveness_score is not None:
-            kyc.liveness_score = event.liveness_score
-            update_fields.append("liveness_score")
-        # Never auto-approve admin_status (Didit → then admin, in that order).
-        kyc.save(update_fields=update_fields)
+
         _emit_kyc_status_changed(
             kyc,
             event.review_status,
@@ -448,7 +505,8 @@ class DiditWebhookView(APIView):
 
 
 class AdminMerchantListView(generics.ListAPIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("merchants.read",)
     serializer_class = AdminMerchantSerializer
 
     def get_queryset(self):
@@ -460,13 +518,14 @@ class AdminMerchantListView(generics.ListAPIView):
 
 
 class AdminMerchantDetailView(generics.RetrieveAPIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("merchants.read",)
     serializer_class = AdminMerchantSerializer
     queryset = MerchantProfile.objects.select_related("user").prefetch_related("user__kyc_records")
 
 
 class AdminMerchantKycView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
     required_capabilities = ("merchants.kyc",)
 
     def patch(self, request, pk):
@@ -494,6 +553,11 @@ class AdminMerchantKycView(APIView):
         kyc.admin_notes = (ser.validated_data.get("reason") or "").strip()
         kyc.reviewed_by = request.user
         kyc.reviewed_at = timezone.now()
+        # AUDIT-012: bind admin decision to the Didit session under review.
+        if next_status == ReviewStatus.APPROVED:
+            kyc.admin_decision_session_id = kyc.provider_session_id or ""
+        elif next_status == ReviewStatus.REJECTED:
+            kyc.admin_decision_session_id = ""
         kyc.save()
         from notifications.emit import emit
         from notifications.keys import key
@@ -522,7 +586,8 @@ class AdminMerchantKycView(APIView):
 
 
 class AdminMerchantStatusView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("merchants.status",)
 
     def patch(self, request, pk):
         ser = AccountStatusSerializer(data=request.data)
@@ -534,7 +599,8 @@ class AdminMerchantStatusView(APIView):
 
 
 class AdminInvestorListView(generics.ListAPIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("investors.read",)
     serializer_class = AdminInvestorSerializer
 
     def get_queryset(self):
@@ -542,13 +608,14 @@ class AdminInvestorListView(generics.ListAPIView):
 
 
 class AdminInvestorDetailView(generics.RetrieveAPIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("investors.read",)
     serializer_class = AdminInvestorSerializer
     queryset = InvestorProfile.objects.select_related("user").prefetch_related("user__kyc_records")
 
 
 class AdminInvestorKycView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
     required_capabilities = ("investors.kyc",)
 
     def patch(self, request, pk):
@@ -576,6 +643,10 @@ class AdminInvestorKycView(APIView):
         kyc.admin_notes = (ser.validated_data.get("reason") or "").strip()
         kyc.reviewed_by = request.user
         kyc.reviewed_at = timezone.now()
+        if next_status == ReviewStatus.APPROVED:
+            kyc.admin_decision_session_id = kyc.provider_session_id or ""
+        elif next_status == ReviewStatus.REJECTED:
+            kyc.admin_decision_session_id = ""
         kyc.save()
         from notifications.emit import emit
         from notifications.keys import key
@@ -604,7 +675,8 @@ class AdminInvestorKycView(APIView):
 
 
 class AdminInvestorStatusView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("investors.status",)
 
     def patch(self, request, pk):
         ser = AccountStatusSerializer(data=request.data)

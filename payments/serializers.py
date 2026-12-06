@@ -24,6 +24,7 @@ class PaymentIntentSerializer(serializers.ModelSerializer):
     total_debit_cents = serializers.SerializerMethodField()
     settlement_path = serializers.SerializerMethodField()
     simulate_settle_available = serializers.SerializerMethodField()
+    portal = serializers.SerializerMethodField()
 
     class Meta:
         model = PaymentIntent
@@ -47,10 +48,16 @@ class PaymentIntentSerializer(serializers.ModelSerializer):
             "total_debit_cents",
             "settlement_path",
             "simulate_settle_available",
+            "portal",
         )
 
     def _meta(self, obj: PaymentIntent) -> dict:
         return obj.meta if isinstance(obj.meta, dict) else {}
+
+    def get_portal(self, obj: PaymentIntent) -> str:
+        """Portal that started the payment ("merchant" or "investor"), if known."""
+        value = str(self._meta(obj).get("portal") or "")
+        return value if value in ("merchant", "investor") else ""
 
     def get_checkout_url(self, obj: PaymentIntent) -> str:
         return str(self._meta(obj).get("checkout_url") or "")

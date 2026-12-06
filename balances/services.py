@@ -84,41 +84,37 @@ def debit_available(
         if existing:
             return existing
 
-    balance = Balance.objects.select_for_update().get(pk=get_or_create_balance(user).pk)
-    if balance.available_cents < amount_cents:
-        raise ValidationError("Insufficient available balance.")
-    # AUDIT-029: optional ceiling from the same locked unrestricted computation.
-    if ceiling_cents is not None and amount_cents > ceiling_cents:
-        raise ValidationError("Insufficient withdrawable balance.")
-
-    balance.available_cents -= amount_cents
-    if hold:
-        balance.held_cents += amount_cents
-    balance.save(update_fields=["available_cents", "held_cents", "updated_at"])
-
+    # AUDIT-007 residual: nested savepoint so IntegrityError does not poison outer txn.
     try:
-        return BalanceTransaction.objects.create(
-            balance=balance,
-            type=tx_type,
-            status=BalanceTransaction.Status.SUCCESSFUL
-            if not hold
-            else BalanceTransaction.Status.PENDING,
-            amount_cents=amount_cents,
-            destination_label=destination_label,
-            invoice=invoice,
-            pool=pool,
-            payment_intent=payment_intent,
-            idempotency_key=idempotency_key,
-        )
+        with transaction.atomic():
+            balance = Balance.objects.select_for_update().get(pk=get_or_create_balance(user).pk)
+            if balance.available_cents < amount_cents:
+                raise ValidationError("Insufficient available balance.")
+            # AUDIT-029: optional ceiling from the same locked unrestricted computation.
+            if ceiling_cents is not None and amount_cents > ceiling_cents:
+                raise ValidationError("Insufficient withdrawable balance.")
+
+            balance.available_cents -= amount_cents
+            if hold:
+                balance.held_cents += amount_cents
+            balance.save(update_fields=["available_cents", "held_cents", "updated_at"])
+            return BalanceTransaction.objects.create(
+                balance=balance,
+                type=tx_type,
+                status=BalanceTransaction.Status.SUCCESSFUL
+                if not hold
+                else BalanceTransaction.Status.PENDING,
+                amount_cents=amount_cents,
+                destination_label=destination_label,
+                invoice=invoice,
+                pool=pool,
+                payment_intent=payment_intent,
+                idempotency_key=idempotency_key,
+            )
     except IntegrityError:
         if idempotency_key:
             existing = BalanceTransaction.objects.filter(idempotency_key=idempotency_key).first()
             if existing:
-                # Concurrent loser: reverse the debit we just applied (winner already debited).
-                balance.available_cents += amount_cents
-                if hold:
-                    balance.held_cents = max(0, balance.held_cents - amount_cents)
-                balance.save(update_fields=["available_cents", "held_cents", "updated_at"])
                 return existing
         raise
 
@@ -153,6 +149,44 @@ def release_hold_for_intent(payment_intent) -> BalanceTransaction:
     return tx
 
 
+def _fee_idempotency_key_for_intent(payment_intent) -> str | None:
+    from payments.models import PaymentIntent
+
+    kind = getattr(payment_intent, "kind", None)
+    if kind == PaymentIntent.Kind.WITHDRAWAL:
+        return f"wdr-fee-{payment_intent.id}"
+    if kind == PaymentIntent.Kind.INVOICE_PAYOUT:
+        return f"inv-withdraw-fee-{payment_intent.id}"
+    return None
+
+
+def refund_fee_for_intent(payment_intent) -> BalanceTransaction | None:
+    """Return a previously debited payout fee when the hold is rejected/expired."""
+    fee_key = _fee_idempotency_key_for_intent(payment_intent)
+    if not fee_key:
+        return None
+    refund_key = f"{fee_key}-refund"
+    existing = BalanceTransaction.objects.filter(idempotency_key=refund_key).first()
+    if existing:
+        return existing
+    fee_tx = BalanceTransaction.objects.filter(
+        idempotency_key=fee_key,
+        type=BalanceTransaction.Type.FEE,
+        status=BalanceTransaction.Status.SUCCESSFUL,
+    ).first()
+    if not fee_tx or fee_tx.amount_cents <= 0:
+        return None
+    return credit_available(
+        payment_intent.user,
+        fee_tx.amount_cents,
+        tx_type=BalanceTransaction.Type.FEE_REFUND,
+        destination_label="Fee refund · cancelled payout",
+        invoice=getattr(payment_intent, "invoice", None),
+        payment_intent=payment_intent,
+        idempotency_key=refund_key,
+    )
+
+
 @transaction.atomic
 def reject_hold_for_intent(payment_intent) -> BalanceTransaction:
     """Return held funds to available after a rejected/failed payout."""
@@ -165,6 +199,7 @@ def reject_hold_for_intent(payment_intent) -> BalanceTransaction:
     balance.save(update_fields=["held_cents", "available_cents", "updated_at"])
     tx.status = BalanceTransaction.Status.REJECTED
     tx.save(update_fields=["status", "updated_at"])
+    refund_fee_for_intent(payment_intent)
     return tx
 
 
@@ -229,26 +264,28 @@ def record_fee(
         )
         if existing:
             return existing
-    balance = Balance.objects.select_for_update().get(pk=get_or_create_balance(user).pk)
-    if debit:
-        if balance.available_cents < amount_cents:
-            raise ValidationError("Insufficient available balance for fee.")
-        if ceiling_cents is not None and amount_cents > ceiling_cents:
-            raise ValidationError("Insufficient withdrawable balance for fee.")
-        balance.available_cents -= amount_cents
-        balance.save(update_fields=["available_cents", "updated_at"])
+    # AUDIT-007 residual: nested savepoint mirrors credit_available.
     try:
-        return BalanceTransaction.objects.create(
-            balance=balance,
-            type=BalanceTransaction.Type.FEE,
-            status=BalanceTransaction.Status.SUCCESSFUL,
-            amount_cents=amount_cents,
-            destination_label=destination_label,
-            invoice=invoice,
-            pool=pool,
-            payment_intent=payment_intent,
-            idempotency_key=idempotency_key,
-        )
+        with transaction.atomic():
+            balance = Balance.objects.select_for_update().get(pk=get_or_create_balance(user).pk)
+            if debit:
+                if balance.available_cents < amount_cents:
+                    raise ValidationError("Insufficient available balance for fee.")
+                if ceiling_cents is not None and amount_cents > ceiling_cents:
+                    raise ValidationError("Insufficient withdrawable balance for fee.")
+                balance.available_cents -= amount_cents
+                balance.save(update_fields=["available_cents", "updated_at"])
+            return BalanceTransaction.objects.create(
+                balance=balance,
+                type=BalanceTransaction.Type.FEE,
+                status=BalanceTransaction.Status.SUCCESSFUL,
+                amount_cents=amount_cents,
+                destination_label=destination_label,
+                invoice=invoice,
+                pool=pool,
+                payment_intent=payment_intent,
+                idempotency_key=idempotency_key,
+            )
     except IntegrityError:
         if not idempotency_key:
             raise

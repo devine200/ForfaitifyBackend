@@ -4,9 +4,18 @@ from invoices.models import Invoice, InvoiceAcknowledgement, InvoiceDocument
 
 
 class InvoiceDocumentSerializer(serializers.ModelSerializer):
+    """AUDIT-005: never expose raw /media/ paths — authenticated download route only."""
+
+    file = serializers.SerializerMethodField()
+
     class Meta:
         model = InvoiceDocument
         fields = ("id", "name", "file", "visibility", "created_at")
+
+    def get_file(self, obj):
+        if str(obj.visibility or "").lower() == "redacted":
+            return ""
+        return f"/invoices/documents/{obj.id}/download"
 
 
 class InvoiceSerializer(serializers.ModelSerializer):

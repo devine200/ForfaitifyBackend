@@ -100,6 +100,14 @@ class PoolDetailView(generics.RetrieveAPIView):
     serializer_class = PoolSerializer
     queryset = Pool.objects.prefetch_related("loan_tiers", "epochs", "positions")
 
+    def get_object(self):
+        obj = super().get_object()
+        if not _can_access_private_pool(self.request.user, obj):
+            from django.http import Http404
+
+            raise Http404
+        return obj
+
 
 class CustomPoolCreateView(APIView):
     permission_classes = [IsInvestor, HasApprovedKyc]
@@ -170,7 +178,8 @@ class CustomPoolUpdateView(APIView):
 
 
 class AdminPoolCreateView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("pools.manage",)
 
     def post(self, request):
         ser = AdminPoolCreateSerializer(data=request.data)
@@ -199,7 +208,8 @@ class AdminPoolCreateView(APIView):
 
 
 class AdminPoolUpdateView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("pools.manage",)
 
     def patch(self, request, pk):
         pool = Pool.objects.get(pk=pk)
@@ -222,7 +232,17 @@ class AdminPoolUpdateView(APIView):
             if field in data:
                 setattr(pool, field, data[field])
         if "status" in request.data:
-            pool.status = request.data["status"]
+            # AUDIT-025: only allow legal Pool.Status transitions.
+            nxt = request.data["status"]
+            if nxt not in Pool.Status.values:
+                return Response({"detail": "Invalid pool status."}, status=400)
+            allowed = {
+                Pool.Status.ACTIVE: {Pool.Status.INACTIVE},
+                Pool.Status.INACTIVE: {Pool.Status.ACTIVE},
+            }
+            if nxt != pool.status and nxt not in allowed.get(pool.status, set()):
+                return Response({"detail": "Illegal pool status transition."}, status=400)
+            pool.status = nxt
         if pool.auto_funding is False:
             pool.allow_public = False
         if "target_return_bps" not in data and tiers is not None:
@@ -235,7 +255,8 @@ class AdminPoolUpdateView(APIView):
 
 
 class AdminPoolCloseView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("pools.manage",)
 
     def post(self, request, pk):
         pool = Pool.objects.get(pk=pk)
@@ -292,10 +313,12 @@ class PoolWithdrawalCreateView(APIView):
                 },
                 status=400,
             )
+        idem = (request.headers.get("Idempotency-Key") or "").strip() or None
         req = request_pool_withdrawal(
             pool,
             request.user.investor_profile,
             ser.validated_data["amount_cents"],
+            idempotency_key=idem,
         )
         return Response(PoolWithdrawalSerializer(req).data, status=201)
 
@@ -303,7 +326,8 @@ class PoolWithdrawalCreateView(APIView):
 class PoolWithdrawalListView(generics.ListAPIView):
     """Admin-only queue of pool withdrawal requests for a pool."""
 
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("pools.withdrawals",)
     serializer_class = PoolWithdrawalSerializer
 
     def get_queryset(self):

@@ -4,12 +4,17 @@ from kyc.models import KycRecord, ReviewStatus
 
 
 def _kind_approved(user, kind: str) -> bool:
-    return KycRecord.objects.filter(
+    # AUDIT-012: admin approval must match the current provider session.
+    qs = KycRecord.objects.filter(
         user=user,
         verification_kind=kind,
         provider_status=ReviewStatus.APPROVED,
         admin_status=ReviewStatus.APPROVED,
-    ).exists()
+    )
+    for rec in qs:
+        if rec.is_fully_approved:
+            return True
+    return False
 
 
 def _profile_suspended(user, *, merchant: bool = False, investor: bool = False) -> bool:
@@ -33,7 +38,9 @@ def admin_capabilities_for(user) -> list[str]:
             membership = None
     if membership and membership.is_active:
         return sorted(membership.capability_set())
-    if getattr(user, "is_admin", False):
+    # AUDIT-023: membership-less admins get no capabilities (fail closed).
+    # Django superusers keep full capability set for break-glass ops.
+    if getattr(user, "is_superuser", False):
         from admin_ops.models import ALL_ADMIN_CAPABILITIES
 
         return list(ALL_ADMIN_CAPABILITIES)
@@ -68,8 +75,12 @@ class HasAdminCapability(BasePermission):
         if not IsAdmin().has_permission(request, view):
             return False
         required = getattr(view, "required_capabilities", None) or self.required_capabilities
+        # AUDIT-013/014 residual: mutating views with empty required fail closed.
         if not required:
-            return True
+            method = getattr(request, "method", "GET") or "GET"
+            if method.upper() in ("GET", "HEAD", "OPTIONS"):
+                return True
+            return False
         return user_has_admin_capability(request.user, *required)
 
 

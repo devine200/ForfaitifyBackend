@@ -38,6 +38,7 @@ class BalanceTransaction(UUIDModel):
         REPAYMENT = "repayment", "Repayment"
         RETURN = "return", "Return"
         FEE = "fee", "Fee"
+        FEE_REFUND = "fee_refund", "Fee refund"
         FUNDING = "funding", "Funding"
         POOL_ALLOCATE = "pool_allocate", "Pool allocate"
         POOL_WITHDRAW = "pool_withdraw", "Pool withdraw"

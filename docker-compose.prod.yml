@@ -1,0 +1,52 @@
+# AUDIT-039: production Compose overlay — pin security toggles.
+# Audit scope: prod-first. See docs/ENVIRONMENT.md (test/stub gaps are accepted non-goals).
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build -d
+#
+# AUDIT-029: keep exactly one Beat replica. Do NOT:
+#   docker compose ... up --scale beat=2
+#
+# Health: api.healthcheck stays on GET /health/ (liveness) so worker/beat can start.
+# After Beat ticks, smoke GET /health/background (readiness) — Railway uses that path.
+services:
+  api:
+    environment:
+      FORFAITIFY_MODE: prod
+      AUTH_STUB_MODE: "False"
+      PAYMENT_PROCESSOR: flutterwave
+      DIDIT_MODE: live
+      COSIGN_MODE: docusign
+      DJANGO_DEBUG: "False"
+      CELERY_TASK_ALWAYS_EAGER: "False"
+  worker:
+    environment:
+      FORFAITIFY_MODE: prod
+      AUTH_STUB_MODE: "False"
+      PAYMENT_PROCESSOR: flutterwave
+      DIDIT_MODE: live
+      COSIGN_MODE: docusign
+      DJANGO_DEBUG: "False"
+      CELERY_TASK_ALWAYS_EAGER: "False"
+    depends_on:
+      api:
+        condition: service_healthy
+  beat:
+    # AUDIT-029: single scheduler — never scale this service above 1.
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    environment:
+      FORFAITIFY_MODE: prod
+      AUTH_STUB_MODE: "False"
+      PAYMENT_PROCESSOR: flutterwave
+      DIDIT_MODE: live
+      COSIGN_MODE: docusign
+      DJANGO_DEBUG: "False"
+      CELERY_TASK_ALWAYS_EAGER: "False"
+    depends_on:
+      api:
+        condition: service_healthy

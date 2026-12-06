@@ -2,6 +2,8 @@ def format_usd(cents: int | None) -> str:
     """Format minor units (kobo) as NGN. Name kept for call-site compatibility."""
     if cents is None:
         return "—"
+    if cents % 100 == 0:
+        return f"₦{cents // 100:,}"
     return f"₦{cents / 100:,.2f}"
 
 

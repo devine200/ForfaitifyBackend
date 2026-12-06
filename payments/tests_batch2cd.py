@@ -33,6 +33,7 @@ class BeatScheduleTests(TestCase):
         keys = set(settings.CELERY_BEAT_SCHEDULE.keys())
         self.assertIn("roll-epochs", keys)
         self.assertIn("expire-payment-intents", keys)
+        self.assertIn("reconcile-processing-payouts", keys)
         self.assertEqual(
             settings.CELERY_BEAT_SCHEDULE["roll-epochs"]["task"],
             "epochs.tasks.roll_epochs_task",
@@ -40,6 +41,10 @@ class BeatScheduleTests(TestCase):
         self.assertEqual(
             settings.CELERY_BEAT_SCHEDULE["expire-payment-intents"]["task"],
             "payments.tasks.expire_payment_intents",
+        )
+        self.assertEqual(
+            settings.CELERY_BEAT_SCHEDULE["reconcile-processing-payouts"]["task"],
+            "payments.tasks.reconcile_processing_payouts",
         )
 
 
@@ -205,6 +210,8 @@ class OwnerFundStableKeyTests(TestCase):
             verification_kind="kyc",
             provider_status=ReviewStatus.APPROVED,
             admin_status=ReviewStatus.APPROVED,
+            provider_session_id="sess-test",
+            admin_decision_session_id="sess-test",
         )
         merchant_user = User.objects.create_user(
             email="mowner@example.com", password="password12", is_active=True
@@ -228,6 +235,7 @@ class OwnerFundStableKeyTests(TestCase):
             loan_amount_cents=80_000,
             repayment_amount_cents=88_000,
             review_status=Invoice.ReviewStatus.APPROVED,
+            insurance_status=Invoice.InsuranceStatus.VERIFIED,
         )
         self.client = APIClient()
         self.client.force_authenticate(user=self.user)

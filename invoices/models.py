@@ -161,3 +161,20 @@ class InvoiceAcknowledgement(UUIDModel):
 
     class Meta:
         unique_together = ("invoice", "kind")
+
+
+class InvoiceFundingShare(UUIDModel):
+    """Snapshot of pool position shares at fund time (AUDIT-010 residual)."""
+
+    invoice = models.ForeignKey(Invoice, on_delete=models.CASCADE, related_name="funding_shares")
+    investor = models.ForeignKey(
+        "accounts.InvestorProfile",
+        on_delete=models.CASCADE,
+        related_name="invoice_funding_shares",
+    )
+    principal_cents = models.BigIntegerField()
+    share_bps = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        unique_together = ("invoice", "investor")
+        ordering = ["id"]

@@ -224,11 +224,11 @@ def compose(event_type: str, ctx: dict) -> dict | None:
         who = inviter or "A merchant"
         return {
             "subject": f"{who} asked you to co-sign {invoice}" if invoice else f"{who} asked you to co-sign an invoice",
-            "preheader": "Review the receivable before you sign.",
+            "preheader": "Review the invoice before you sign.",
             "eyebrow": "Co-sign",
             "headline": "You have a document to review",
             "body": (
-                f"{who} invited you to co-sign {invoice or 'a receivable'} on Forfaitify. "
+                f"{who} invited you to co-sign {invoice or 'an invoice'} on Forfaitify. "
                 "Open the invitation, read the terms, and sign only if you agree. "
                 "The invitation expires in 14 days."
             ),
@@ -409,7 +409,7 @@ def compose(event_type: str, ctx: dict) -> dict | None:
         if approved:
             return {
                 "subject": f"{invoice} was approved for funding" if invoice else "Your invoice was approved",
-                "preheader": "Your receivable is moving into the funding stage.",
+                "preheader": "Your invoice is moving into the funding stage.",
                 "eyebrow": "Invoice review",
                 "headline": "Your invoice was approved",
                 "body": (

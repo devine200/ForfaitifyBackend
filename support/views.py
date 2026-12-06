@@ -5,7 +5,12 @@ from rest_framework import generics, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from common.permissions import IsAdmin, IsMerchantOrInvestor
+from common.permissions import (
+    HasAdminCapability,
+    IsAdmin,
+    IsMerchantOrInvestor,
+    user_has_admin_capability,
+)
 from notifications.emit import emit, ticket_room
 from notifications.keys import key
 from support.models import SupportMessage, SupportTicket
@@ -41,9 +46,28 @@ def _emit_support(ticket, *, title: str, body: str, users):
     )
 
 
+def _ticket_access_denied(request, ticket) -> Response | None:
+    """
+    AUDIT-037: requester may mutate own ticket; admins need support.manage.
+    Returns a Response on denial, else None.
+    """
+    if ticket.requester_id == request.user.id and not getattr(request.user, "is_admin", False):
+        return None
+    if getattr(request.user, "is_admin", False):
+        if user_has_admin_capability(request.user, "support.manage"):
+            return None
+        return Response({"detail": HasAdminCapability.message}, status=403)
+    if ticket.requester_id == request.user.id:
+        return None
+    return Response({"detail": "Forbidden."}, status=403)
+
+
 class SupportTicketListCreateView(APIView):
     def get(self, request):
         if getattr(request.user, "is_admin", False):
+            # AUDIT-037: admin ticket dump requires support.manage.
+            if not user_has_admin_capability(request.user, "support.manage"):
+                return Response({"detail": HasAdminCapability.message}, status=403)
             qs = SupportTicket.objects.all()
         else:
             qs = SupportTicket.objects.filter(requester=request.user)
@@ -83,6 +107,8 @@ class SupportTicketDetailView(generics.RetrieveAPIView):
 
     def get_queryset(self):
         if getattr(self.request.user, "is_admin", False):
+            if not user_has_admin_capability(self.request.user, "support.manage"):
+                return SupportTicket.objects.none()
             return SupportTicket.objects.prefetch_related("messages")
         return SupportTicket.objects.filter(requester=self.request.user).prefetch_related("messages")
 
@@ -92,8 +118,9 @@ class SupportMessageCreateView(APIView):
         ticket = SupportTicket.objects.filter(pk=pk).first()
         if not ticket:
             return Response({"detail": "Not found."}, status=404)
-        if not request.user.is_admin and ticket.requester_id != request.user.id:
-            return Response({"detail": "Forbidden."}, status=403)
+        denied = _ticket_access_denied(request, ticket)
+        if denied is not None:
+            return denied
         if ticket.status == SupportTicket.Status.CLOSED:
             return Response({"detail": "Ticket closed."}, status=400)
         ser = MessageCreateSerializer(data=request.data)
@@ -120,8 +147,9 @@ class SupportTicketCloseView(APIView):
         ticket = SupportTicket.objects.filter(pk=pk).first()
         if not ticket:
             return Response({"detail": "Not found."}, status=404)
-        if not request.user.is_admin and ticket.requester_id != request.user.id:
-            return Response({"detail": "Forbidden."}, status=403)
+        denied = _ticket_access_denied(request, ticket)
+        if denied is not None:
+            return denied
         ticket.status = SupportTicket.Status.CLOSED
         ticket.closed_at = timezone.now()
         ticket.save(update_fields=["status", "closed_at", "updated_at"])
@@ -129,7 +157,8 @@ class SupportTicketCloseView(APIView):
 
 
 class SupportTicketReopenView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdmin, HasAdminCapability]
+    required_capabilities = ("support.manage",)
 
     def post(self, request, pk):
         ticket = SupportTicket.objects.get(pk=pk)

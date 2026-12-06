@@ -11,7 +11,7 @@ from django.test import TestCase, override_settings
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient
 
-from accounts.auth_cookies import REFRESH_COOKIE_NAME
+from accounts.auth_cookies import CSRF_COOKIE_NAME, REFRESH_COOKIE_NAME
 from accounts.models import InvestorProfile, MerchantProfile
 from balances.services import get_or_create_balance
 from invoices.models import Invoice
@@ -55,11 +55,31 @@ class AuthCookieTests(TestCase):
         )
         self.assertNotIn("refresh", login.data)
         refresh = login.cookies[REFRESH_COOKIE_NAME].value
+        csrf = login.cookies[CSRF_COOKIE_NAME].value
         self.client.cookies[REFRESH_COOKIE_NAME] = refresh
-        res = self.client.post("/api/v1/auth/refresh", {}, format="json")
+        self.client.cookies[CSRF_COOKIE_NAME] = csrf
+        # AUDIT-036: double-submit CSRF required when refresh cookie is present.
+        res = self.client.post(
+            "/api/v1/auth/refresh",
+            {},
+            format="json",
+            HTTP_X_CSRFTOKEN=csrf,
+        )
         self.assertEqual(res.status_code, 200)
         self.assertIn("access", res.data)
         self.assertNotIn("refresh", res.data)
+
+    def test_refresh_without_csrf_rejected(self):
+        login = self.client.post(
+            "/api/v1/auth/login",
+            {"email": "auth@example.com", "password": "password12", "role": "merchant"},
+            format="json",
+        )
+        refresh = login.cookies[REFRESH_COOKIE_NAME].value
+        self.client.cookies[REFRESH_COOKIE_NAME] = refresh
+        res = self.client.post("/api/v1/auth/refresh", {}, format="json")
+        self.assertEqual(res.status_code, 403)
+        self.assertEqual(res.data.get("code"), "csrf_failed")
 
     def test_refresh_body_alone_rejected(self):
         login = self.client.post(
@@ -218,6 +238,7 @@ class ExposureLimitTests(TestCase):
             loan_amount_cents=200_000,
             review_status=Invoice.ReviewStatus.APPROVED,
             pool=self.pool,
+            insurance_status=Invoice.InsuranceStatus.VERIFIED,
         )
         with patch("invoices.services.ensure_signatures_complete"), patch(
             "invoices.services.ensure_parties_verified"

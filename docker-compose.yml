@@ -5,11 +5,11 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-forfaitify}
       POSTGRES_USER: ${POSTGRES_USER:-forfaitify}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-forfaitify}
+      # AUDIT-015: require an explicit password — no weak default in compose.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
       - pg_data:/var/lib/postgresql/data
-    ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+    # AUDIT-015: Postgres is internal-only (no host port publish).
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-forfaitify} -d ${POSTGRES_DB:-forfaitify}"]
       interval: 5s
@@ -19,8 +19,7 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    ports:
-      - "${REDIS_PORT:-6379}:6379"
+    # AUDIT-019 residual: Redis is internal-only (no host port publish).
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -35,7 +34,7 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-forfaitify}:${POSTGRES_PASSWORD:-forfaitify}@db:5432/${POSTGRES_DB:-forfaitify}
+      DATABASE_URL: postgres://${POSTGRES_USER:-forfaitify}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forfaitify}
       REDIS_URL: redis://redis:6379/0
       CELERY_TASK_ALWAYS_EAGER: "False"
       DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,api,0.0.0.0}
@@ -52,13 +51,16 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    # Liveness only (/health/) — safe for depends_on. Do NOT use /health/background
+    # here: prod returns 503 until Beat ticks, which would deadlock worker/beat startup.
+    # Ops readiness: probe GET /health/background after the stack is up (see docs/ENVIRONMENT.md).
     healthcheck:
       test:
         [
           "CMD",
           "python",
           "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/admin/login/', timeout=5)",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/', timeout=5)",
         ]
       interval: 15s
       timeout: 5s
@@ -69,10 +71,16 @@ services:
     build: .
     restart: unless-stopped
     command: ["celery", "-A", "ForfaitifyApiCore", "worker", "-l", "info", "--concurrency=2"]
+    healthcheck:
+      test: ["CMD", "celery", "-A", "ForfaitifyApiCore", "inspect", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-forfaitify}:${POSTGRES_PASSWORD:-forfaitify}@db:5432/${POSTGRES_DB:-forfaitify}
+      DATABASE_URL: postgres://${POSTGRES_USER:-forfaitify}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forfaitify}
       REDIS_URL: redis://redis:6379/0
       CELERY_TASK_ALWAYS_EAGER: "False"
       RUN_MIGRATIONS: "false"
@@ -87,31 +95,46 @@ services:
       redis:
         condition: service_healthy
       api:
-        condition: service_started
+        condition: service_healthy
 
-  # AUDIT-014: Beat publishes CELERY_BEAT_SCHEDULE; worker alone does not.
+  # AUDIT-014/015: Beat publishes CELERY_BEAT_SCHEDULE; worker alone does not.
+  # AUDIT-029: run exactly one Beat (do not --scale beat=N). See docs/ENVIRONMENT.md.
+  # For production toggles use: docker compose -f docker-compose.yml -f docker-compose.prod.yml up
   beat:
     build: .
     restart: unless-stopped
-    command: ["celery", "-A", "ForfaitifyApiCore", "beat", "-l", "info"]
+    command: ["celery", "-A", "ForfaitifyApiCore", "beat", "-l", "info", "--schedule", "/var/lib/celery/celerybeat-schedule"]
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-forfaitify}:${POSTGRES_PASSWORD:-forfaitify}@db:5432/${POSTGRES_DB:-forfaitify}
+      DATABASE_URL: postgres://${POSTGRES_USER:-forfaitify}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forfaitify}
       REDIS_URL: redis://redis:6379/0
       CELERY_TASK_ALWAYS_EAGER: "False"
       RUN_MIGRATIONS: "false"
       FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:-http://127.0.0.1:5173}
     volumes:
       - media_data:/app/media
+      - beat_schedule:/var/lib/celery
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
       api:
-        condition: service_started
+        condition: service_healthy
+    # AUDIT-045: beat process must stay up (schedule file appears after first tick).
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pgrep -f 'celery.*beat' >/dev/null || exit 1",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
 
 volumes:
   pg_data:
   media_data:
+  beat_schedule:

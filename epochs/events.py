@@ -1,4 +1,5 @@
 from notifications.emit import emit
+from pools.links import investor_pool_href
 from notifications.keys import key
 from pools.models import PoolPosition
 
@@ -18,7 +19,7 @@ def emit_epoch_advanced(epoch) -> None:
                 "kind": "warn",
                 "title": f"Epoch {epoch.index} → {epoch.state}",
                 "body": f"{epoch.pool.name} moved to {epoch.get_state_display()}.",
-                "href": f"/investor/pools/{epoch.pool_id}",
+                "href": investor_pool_href(epoch.pool),
             },
             invalidate=[
                 key("investorDashboard"),
